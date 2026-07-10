@@ -1,250 +1,312 @@
-# pg_brakes — Architecture
+# pg_brakes architecture
 
-> Companion to the spec. Source of truth for *intent* is [`docs/spec/SPEC.md`](spec/SPEC.md) (v0.8, build-frozen); recorded deviations live in [`docs/spec/SPEC.amendments.md`](spec/SPEC.amendments.md). This document describes the system **as it exists in the tree today** and flags what is stubbed or fast-follow.
+The current architecture follows
+[`ADR-0001`](adr/0001-v0-1-safety-postures.md). Capability maturity and evidence
+come from [`capabilities.json`](../capabilities.json), rendered in
+[`capabilities.md`](capabilities.md). The files under `docs/spec/` are historical
+design records, not the current status ledger.
 
-## What this is
+## Runtime postures
 
-pg_brakes lets AI agents read and write **production Postgres** safely. The honest guarantee is split by damage class (SPEC §1):
+### Production Read Posture
 
-- **Writes (reversible damage):** 0 catastrophic false-negatives **by construction** — every applied write is bounded + reversible (data-loss prevented or undoable).
-- **Reads (disclosure):** *not* zero, never "impossible." The structural guarantee is **bounded disclosure** (≤ a per-role byte/row budget, then cutoff/kill) + **best-effort detection**. The audit log is **tamper-evident**, not tamper-proof.
+The only v0.1 posture eligible for production evaluation. The agent receives read
+tools, reaches PostgreSQL through the proxy-origin seam, and is constrained by:
 
-The safety guarantee is the **deterministic floor** — role wall + bounded blast radius + reversibility + byte/timeout cutoffs. It **never** depends on an LLM. The LLM risk-gate is tighten-only and is **fast-follow**; in the MVP the `RiskEngine` is a stub that always returns `Allow` (SPEC §11.5).
+- the native least-privilege WALL role;
+- extended-protocol-only, default-deny handling of the Recognized Read Subset;
+- row, byte, statement-time, and cumulative-window budgets;
+- cancellation and the out-of-band warden;
+- authoritative `_meta` audit evidence.
 
-### Status snapshot (sprint plan, SPEC §7)
+Eligibility is refusal-oriented: an unknown network origin, credential path,
+transport mode, audit sink, or operational prerequisite is unsupported. The
+proxy uses mutually verified backend SCRAM and CA/hostname-verified TLS on its
+read-backend hop with no plaintext fallback. Applyd, warden, audit, doctor, and
+the MCP audit reader use a shared synchronous connector: TCP defaults to
+certificate- and hostname-validated TLS with no downgrade; production postures
+reject explicit plaintext TCP; Unix sockets are accepted as local OS transport.
+Extra trust roots come from `PGB_PG_ROOT_CERT` or `PGSSLROOTCERT`. Doctor makes
+missing/open HBA, replica, and audit evidence blocking outside Development
+Posture. External firewall, cloud-network, and dedicated process/egress identity
+still require deployment evidence.
 
-| Sprint | Scope | State |
-|---|---|---|
-| **S0** | Skeleton, WALL/network boundary, core seams, contracts, fidelity gate | **Merged, green on PG18** |
-| **S1** | pgwire codec, read enforcement, audit chain, proxy | **Merged, green on PG18** |
-| **S2** | Clone-orchestrator dry-run + clone governance | **Merged, green on PG18** |
-| **S3** | Guarded apply + typed-inverse (reversibility vs golden state) | **In progress** |
-| **S4** | Warden, MCP, policy wiring, audit anchor, deferred read gates (EXPLAIN/cumulative budget), CLI approval | **Upcoming** |
-| **S5** | Focused deterministic benchmark + marquee MCP-bypass repro | **Upcoming** |
-| — | LLM gating engine (read-path, trust, calibration) | **Fast-follow** (SPEC §15.2) |
+### Experimental Write Posture
 
----
+Non-production. Candidate SQL may execute only after catalog certification and
+only on an operator-provisioned rehearsal target proven to be a different
+running PostgreSQL instance. The v0.1 Certified Write Envelope is one
+schema-qualified, unaliased ordinary permanent table; an exact-literal-key
+`UPDATE` or `DELETE`; literal-only assignments; full-row pre-image; a sole
+`int4` primary key; and the catalog/type/constraint exclusions defined in
+[`CONTEXT.md`](../CONTEXT.md).
 
-## 1. The four layers + the mandatory network boundary
+Apply may report success only after durable Recovery Material exists. Revert
+must accept a Recovery Receipt, survive process restart, and require a signed,
+single-use operator approval. Applyd implements these foundations with a write-ahead `_meta`
+record and an operator-only revert RPC. Writes remain experimental because clone
+provenance/governance, operator identity, production audit retention, operational
+hardening, and independent review are not production-qualified.
 
-Architecture is **four layers plus one blocking network boundary** (SPEC §3). The boundary is layer 0 because without it an agent connects direct-to-DB and bypasses every other layer.
+### Development Posture
 
-0. **NETWORK BOUNDARY (blocking).** The agent role's `pg_hba.conf` + network policy permit connections **only from the proxy host**. This is what makes the proxy meaningful — it closes the direct-to-DB hole that defeats app-layer-only protection.
-1. **WALL — native Postgres roles/RLS (hardened).** The WALL is **agent-scoped** (issue #108 — the default `deploy/sql/10_hardened_role.sql` constrains `pgb_agent`/`pgb_applier` and does **not** `REVOKE … FROM PUBLIC`, so it is safe on a shared BYO DB): the agent role is `NOINHERIT`, member of nothing, no superuser, no write grant (default-deny on data), SELECT-whitelisted; every `pg_*` predefined role (`pg_read_all_data`, …) + `REPLICATION` revoked; agent `EXECUTE` on existing `public` functions revoked; `search_path` pinned; `dblink`/`postgres_fdw`/`COPY … PROGRAM`/`lo_import`/`lo_export`/`pg_read_file` denied structurally (superuser/predefined-role gated). **Honest residual (the agent-only default does NOT revoke `PUBLIC`):** on a shared BYO DB `PUBLIC`'s default function-`EXECUTE` (on funcs created after apply), `TEMP` (`CREATE TEMP TABLE`), and the in-DB large-object write built-ins (`lo_*`) remain at the DB level — none can be denied by an agent-scoped revoke (the **B-lo** residual). That write class is contained **through the proxy** by the M2a fail-closed read classifier (layer 2, #114/#115 — `SELECT lo_create()`/non-allowlisted or qualified fn / custom operator / qualified cast / `FOR`-lock all classify `NotRead` → Blocked) and **direct-to-DB** by the layer-0 network boundary; the opt-in `deploy/sql/21_public_lockdown.sql` restores the DB-level `… FROM PUBLIC` denies for a dedicated DB (see `SPEC.amendments.md` A-M2, `KNOWN_BYPASSES.md` B-lo). "Not superuser" is insufficient. This is the un-foolable backstop.
-2. **ENFORCEMENT — the Rust proxy (inline, agent-only endpoint) + the out-of-band warden.** The proxy forces the extended protocol (kills statement-stacking), rejects simple-query/COPY, is read-only, meters a byte/row mid-stream cutoff, injects `statement_timeout`, and hash-chains an audit record for every statement. The warden (out-of-band) kills only proxy-tagged / agent-role sessions and owns the circuit breaker.
-3. **INTENT/UX — MCP server (cooperative).** Intent-typed tools that execute *through* the proxy. Not a security boundary by itself.
-4. **WRITE-SAFETY (two impls, one guarantee = bounded + reversible).** *Baseline* **guarded apply** (no deps) — apply in a txn on the primary with a PITR fence + PK-set/row-count guard (abort before commit on overrun) + typed-inverse. *Upgrade* **DBLab thin-clone dry-run** (OPTIONAL, the moat) — rehearse on an isolated clone, preview the measured blast radius at zero prod impact, then guarded apply. A clone is **prod-classified data** and is governed (encryption, RLS/grant parity, mandatory teardown).
+The local stack and integration suites use throwaway PostgreSQL clusters,
+primary transaction rehearsal, and a local file/HMAC anchor. These are useful
+test Adapters but cannot establish production eligibility.
 
-### The boundary diagram (SPEC §3)
+## Enforcement layout
 
-```
-   AI agent (MCP)         hostile/raw client
-        |                        |
-   (MCP tools)              (raw libpq)
-        v                        v
-  +-----------+   exec-thru  +==================+   pg_hba: ONLY from proxy host
-  | MCP server|------------->|  Apache PROXY    |  read-only, replica-route,
-  | propose/  |              |  EXPLAIN(advisory)|  byte+cumulative cutoff,
-  | dry_run/  |              |  timeout, audit  |  extended-proto only, NO COPY
-  | apply/... |              +========+=========+
-  +-----+-----+                       | reads
-        | dry_run/apply               v
-        v                      +---------------+      +----------------+
-  +-------------------+ clone  | DBLab CLONE   |      | Postgres REPLICA|
-  | clone-orchestr.   |------> | (prod-PII!    |      +-------+--------+
-  | PK-set guard,     |        |  governed:    |              |
-  | PITR fence,       |        |  enc, RLS-par,|              |
-  | typed-inverse,    |        |  teardown)    |     guarded apply
-  | drift re-check    |        +---------------+        |  (fence+guard)
-  +---------+---------+                                 v
-            ^                                    Postgres PRIMARY
-   WALL (hardened roles, member-of-nothing) ----------^  ^
-            ^         +--------------+  watch+slots     |
-            +---------|  WARDEN (oob)|--kill agent-tagged backends only
-                      |  breaker(authn)|
-                      +------+-------+
-                             v
-              hash-chained AUDIT + EXTERNAL ANCHOR (WORM/transparency log;
-              signing key separated from operator; audited cannot write audit)
-```
+```text
+                           cooperative
+agent --------------------> pgb-mcp
+                               |
+                 reads         | writes (experimental)
+                               |
+                               v
+                     +-------------------+
+                     | proxy / applyd    |
+                     +---------+---------+
+                               |
+                  dedicated proxy origin
+                               |
+                               v
+                    PostgreSQL WALL roles
+                               |
+             +-----------------+-----------------+
+             |                                   |
+       application data                  authoritative _meta
 
----
-
-## 2. The crate map (as built)
-
-A Cargo workspace (root [`Cargo.toml`](../Cargo.toml), resolver 2, edition 2024, rust 1.90, Apache-2.0). All crates are `publish = false`. The MCP server is the native Rust `pgb-mcp` ([`crates/mcp`](../crates/mcp)) — a workspace member, single-language (the old TS `mcp/server` was removed in EPIC #83); `proto/` is a placeholder.
-
-```
-crates/
-  core/                 pgb-core      — DB-free domain types + one-way-door seams
-  policy/               pgb-policy    — policy.yaml model, RiskEngine seam, intent, grant token
-  pgwire/               pgb-pgwire    — clean-room FE/BE v3 codec + classifier + detector
-  audit/                pgb-audit     — append-only hash-chained tamper-evident records
-  clone-orchestrator/   pgb-clone-orchestrator — dry-run, blast radius, PK-set guard, providers
-  proxy/                pgb-proxy     — inline enforcement endpoint (lib + pgb-proxy bin)
-  warden/               pgb-warden    — out-of-band watchdog (STUB; live loop = S4)
-  cli/                  pgb-cli       — operator approval flow (STUB; live flow = S4)
-  mcp/                  pgb-mcp       — the deployable stdio MCP server (the nine §11 tools)
-  applyd/               pgb-applyd    — the write-path Unix-socket daemon (guarded_apply floor)
-spikes/fidelity/        — throwaway S0 fidelity-spike harness (publish=false, env-gated DB tests)
-proto/                  — placeholder; no IDL generated in S0
-deploy/                 — docker-compose.yml, local-stack.sh, smoke.sh, hba/, init/, sql/
+pgb-warden ---- monitor/terminate --------> tagged agent sessions
+operator-provisioned target <--- rehearsal --- experimental write path
 ```
 
-### `pgb-core` — the contracts every crate builds on
+The MCP process is deliberately cooperative. It improves intent and UX but is
+not a security seam. A hostile client can skip MCP, so the role wall, network
+topology, proxy, applyd, and warden own enforcement.
 
-DB-free and dependency-light by design ([`crates/core/src/lib.rs`](../crates/core/src/lib.rs)). These are the §15.3 **one-way-door seams** — expensive to retrofit, so they were pinned in S0:
+## Read flow
 
-- `clock` — the `Clock` trait + advanceable `MockClock` and `SystemClock`. No wall-clock read ever leaks into gating logic, so warden polls, time-to-auto-stop, and breaker timing are deterministic in tests (SPEC §10.4).
-- `barrier` — `ApplyBarrier::pause_point()`, the deterministic hook between dry-run and apply that drift tests use to inject divergence (`NoopBarrier` in prod, `ClosureBarrier` in tests).
-- `session` — `SessionState`/`TrustLevel` plus the **pure** `trust_transition(events, clock)` function. It is *tighten-only*: benign reads can only raise friction, never raise a floor bound (SPEC §11.1 anti ramp-and-strike).
-- `blast_radius` — the `BlastRadius` dry-run record (`LockHeld`, `LockMode`, `TriggerFired`) — the §10.1 JSON shape.
-- `pk_checksum` — `PkChecksum`/`PkSetBuilder`/`PkTuple`/`PkValue`: the affected-PK-**set** checksum that is the guard's basis. It catches row-identity drift a row count cannot (same count, different rows → abort).
-- `inverse` — the typed-inverse capture format (`InverseKind`, `InversePlan`, `InverseRow`), the `CertifiedAction` set, and `RefusedOp`/`NotRestored` (the default-deny refused-op list; sequences/trigger-side-effects/NOTIFY are explicitly *not* restored).
+1. The agent connects to the proxy using the PostgreSQL extended protocol.
+2. The proxy authenticates the agent and originates a separate backend session
+   as the least-privilege `pgb_agent` role.
+   In Production Read, doctor validates the configured role on the actual
+   replica endpoint; it does not substitute primary-side facts about a
+   same-named role.
+3. Simple-query and frontend COPY frames are rejected. Within the generic
+   parser's Recognized Read Subset, stacked statements, non-read statements,
+   non-allowlisted functions, and unsupported expression shapes are denied.
+   Negative or user-created Parse parameter type OIDs are denied before Bind.
+   Startup/tagged frame sizes are allocation-capped; every agent frame has a
+   receive deadline and every proxy process has a concurrent-session cap.
+4. PostgreSQL grants provide default-deny data access. The proxy injects a
+   statement timeout, meters result rows and bytes, enforces the cumulative
+   window, and cancels or closes on overrun.
+5. The warden monitors and terminates tagged agent sessions, emits slot alarms,
+   trips a local breaker model, and attempts to append action records. Its Rust
+   marker is not external authentication. The proxy does not consume breaker
+   state, so it does not currently shed new traffic.
+6. Covered enforcement evidence is appended to the canonical `_meta` hash chain.
 
-### `pgb-policy` — policy model + the contracts seam
+The classifier is load-bearing on a shared database because the agent-scoped
+hardening intentionally does not alter global `PUBLIC` privileges. The known
+semantic residuals are documented in
+[`KNOWN_BYPASSES.md`](../KNOWN_BYPASSES.md). A dedicated database with stricter
+global revokes reduces that trusted surface. Production Read Posture requires a
+typed `replica.target`, routes reads there, and forbids primary fallback. The
+operator must still establish that the endpoint is physically read-only and has
+an acceptable recovery/lag posture.
 
-[`crates/policy/src/lib.rs`](../crates/policy/src/lib.rs). Pins the one-way-door policy contracts even though the engines behind them are fast-follow:
+The cumulative byte/row meter is shared across concurrent and reconnecting
+sessions for the configured role inside one proxy process. It resets on process
+restart and each proxy instance has an independent allowance.
 
-- `config` — the single **`policy.yaml`** model + validation: per-role SELECT whitelist, single-shot + per-window (`WindowBudget`) byte/row budgets, autonomy `L0–L2` (`AutonomyLevel`), the §12.2 component config (`ReplicaConfig`, `CloneConfig` with `CloneProvider: none|dblab`, `PitrConfig`), and the §14/§10.9 placeholders (`ApproverSet`, `AuditAnchorConfig`). Over-permissive configs (autonomy L3, negative/zero budgets) are **rejected**.
-- `verdict` — the `Verdict` total order `ALLOW < ESCALATE < HOLD < BLOCK` (SPEC §13.4 R2) — the basis of *tighten-only*.
-- `risk` — the `RiskEngine` trait (`{sql, schema, measured_stats, intent_tiers}` → `{verdict, reason, confidence}` via `RiskInput`/`RiskVerdict`/`MeasuredStats`). The only MVP impl is **`AllowStub`** (returns `Allow`). `RiskVerdict::clamp_to_floor` enforces tighten-only *at the seam*, so even a buggy or prompt-injected engine cannot loosen the outcome.
-- `intent` — the **T0–T2** intent-capture schema (`TierT0`/`TierT1`/`TierT2`, `IntentTiers`, `ObservedStep`), the `/* intent: ticket: actor: */` annotation parser (`parse_intent_annotation`), and `statement_class`. **Captured/logged only** in the MVP — not acted on.
-- `grant` — the §14.3 signed, single-use, time-boxed, **proposal-bound** grant: `GrantBinding` (the canonical binding hash), `GrantToken` (Ed25519 sign/verify), and a `NonceStore`/`InMemoryNonceStore` for single-use. The binding + re-verify-at-apply defeats SQL-swap, param-swap, cross-session replay, nonce-replay, and expiry (the five `T-grant-*` tests).
+## Write flow required by ADR-0001
 
-### `pgb-pgwire` — the wire-protocol codec
+```text
+candidate
+   |
+   v
+PG-aware certify ---- refusal on unknown/unsupported semantics
+   |
+   v
+Certified Target + catalog fingerprint + exact keys
+   |
+   v
+operator-provisioned rehearsal ---- exact observed key set + recovery shape
+   |
+   v
+signed, single-use exact approval
+   |
+   v
+guarded apply txn
+   |-- revalidate catalog identity and exact keys
+   |-- capture live full-row pre-images
+   |-- execute generated, exactly quoted SQL
+   |-- enforce caps and effect invariants
+   |-- durably store Recovery Material
+   `-- commit only after Recovery Material is staged durably
+   |
+   v
+Recovery Receipt ---- restart-safe, signed-approval CAS/cardinality revert
+```
 
-[`crates/pgwire/src/lib.rs`](../crates/pgwire/src/lib.rs). A **clean-room** v3 FE/BE codec (built from the protocol spec + the public `sqlparser` AST; no pgDog/AGPL code). Gives the proxy byte-level control so it can enforce the floor:
+Catalog-derived relation/PK identity flows through rehearsal, exact-set approval,
+apply, inverse, and revert; quoted names are preserved; catalog fingerprints are
+revalidated; and primary-key updates are refused. Exact-key certification is the
+only shape accepted by the Experimental Write Posture. It remains experimental
+because clone governance is operator-asserted and operator identity, audit
+retention, operational hardening, and independent review are not
+production-qualified.
+Development alone permits primary transaction rehearsal. Production write tools
+stay disabled.
 
-- `codec` — async length-prefixed framing (`RawFrame`, `read_tagged_frame`, `read_startup_body`, `write_frame`, `MAX_FRAME_LEN`).
-- `frontend` / `backend` — typed FE and BE messages (`StartupMessage`, `SslRequest`, `FrontendMessage`, `BackendMessage`).
-- `scram` — SASL/SCRAM-SHA-256 message bodies.
-- `detector` — tag-only rejection of simple-query/COPY frames (`classify_frontend_tag`, `backend_starts_copy`, `RejectReason`).
-- `classifier` — advisory, **fail-closed** read-only classification (`classify`, `Classification`, `NotReadReason`).
-- `ProtocolMode::{Simple, Extended}` with `is_allowed_for_agent()` — fail-closed: only the **extended** protocol is allowed (kills `COMMIT; DROP SCHEMA …` statement-stacking).
+## Exact PostgreSQL identity
 
-### `pgb-audit` — tamper-evident hash chain
+A Certified Target must come from the PostgreSQL catalog and carry relation OID,
+schema and relation identifiers, primary-key attnum/name/type, and restorable
+column metadata. Identifiers are always schema-qualified and quoted from catalog
+values. Rehearsal, guarded apply, Recovery Material, and revert consume that same
+identity; none may substitute a conventional name such as `id`.
 
-[`crates/audit/src/lib.rs`](../crates/audit/src/lib.rs). Append-only, hash-chained records for *every* statement (including blocked/rejected ones), linked by `record_hash = sha256(prev_hash ∥ canonical_encoding(record))` from `GENESIS_PREV_HASH`. Editing/deleting any mid-chain record breaks the chain; `verify_chain` returns the **first** broken link (`ChainBreak`).
+Catalog fingerprints are revalidated both on the clone and inside the primary
+apply transaction. Rename, type, trigger, rule, relation-kind, or envelope-shape
+drift is a refusal.
 
-- `record` — `AuditRecord`/`AuditPayload`, `Decision` (`ALLOW`/`BLOCK`/`REJECT`), `Principal`, `WriteSafetyRefs`, and the embedded `IntentTiers`.
-- `chain` — `AuditChain` builder + `verify_chain` (the tamper detector).
-- `sink` — the `Sink` trait + `InMemorySink`.
-- `pg` (default-on `pg` feature) — `PgSink`, the Postgres `_meta` sink on an append-only table whose grants REVOKE write from the audited principal.
+## Rehearsal placement
 
-Time is always read from `core::Clock` upstream and passed in as a millisecond stamp, so the crate touches no wall clock. **Fast-follow (S4):** the external WORM **anchor** + KMS **key separation**.
+An operator-provisioned rehearsal Adapter is mandatory for Experimental Write Posture.
+Applyd requires `clone.provider: dblab`, a non-empty `PGB_REHEARSAL_DSN` distinct
+from the primary DSN, and a different `(pg_control_system().system_identifier,
+pg_postmaster_start_time())` before it accepts experimental requests. This
+refuses Unix/TCP aliases and separate databases on one postmaster while admitting
+physical clones with a distinct postmaster start. Both database roles need
+`EXECUTE` on `pg_control_system()`; stock PostgreSQL supplies it through
+`PUBLIC`, but hardened deployments may revoke it. Instance separation is not an
+attestation of DBLab provenance, freshness, or isolation from external systems.
+Applyd does not itself provision that external clone; the operator remains
+responsible for DBLab lifecycle and governance.
+`LocalCloneProvider` supplies a governed
+`pg_basebackup` clone for development and integration testing. The `NoneProvider`
+primary path is Development Posture only.
 
-### `pgb-clone-orchestrator` — dry-run, blast radius, guard, providers
+Rollback protects ordinary transactional row changes. It does not recall
+sequence values, external HTTP calls, foreign-system writes, filesystem effects,
+or arbitrary trigger behavior. Unknown placement or side effects mean refusal.
 
-[`crates/clone-orchestrator/src/lib.rs`](../crates/clone-orchestrator/src/lib.rs). The dry-run blast-radius engine, the PK-set guard, and the clone-governance providers:
+## Approval Interface
 
-- `proposal` — `propose` / `propose_with_ttl` → a `Proposal` (stable id + TTL measured against the injected `Clock`; `DEFAULT_TTL_MILLIS`).
-- `dry_run` — `dry_run` against a `Rehearsal` backend: refuses volatile predicates and PK-less targets *before* executing, otherwise runs the statement in a `BEGIN … ROLLBACK` txn, measures the affected-PK set + cascades + triggers + locks + WAL + duration + LSN/staleness into a `BlastRadius`, then rolls back so nothing is persisted (`classify`, `AffectedTable`, `Measurement`, `WriteKind`, `DryRunError`).
-- `predicate` — AST-walks the WHERE clause; nondeterministic keywords (`NONDETERMINISTIC_KEYWORDS`) are refused by name, every other function is resolved against `pg_proc.provolatile` (volatile/unknown ⇒ refuse, fail-closed): `predicate_volatile_reason`, `FunctionVolatility`, `Volatility`.
-- `provider` — the clone-governance surface: `with_clone`, `LocalCloneProvider`/`DblabProvider`/`NoneProvider` (mapping the `clone.provider: none|dblab` selector), `CloneGovernance`/`DataClassification`/`OwnerIdentity`/`OWNER_MARKER`, RLS/column-grant **parity** checks (`check_parity`, `ParityReport`, `RlsPolicy`, `ColumnGrant`), and the orphan-clone reaper + alarm (`reap_orphans`, `OrphanAlarm`, `ReapOutcome`, `CloneLedger`). Two illustrative failure-path examples ship under [`crates/clone-orchestrator/examples/`](../crates/clone-orchestrator/examples) (`orphan_orchestrator.rs`, `crash_during_basebackup.rs`).
+The owner-only CLI calls `inspect_approval` before any signature exists. Applyd
+returns the canonical binding and typed exact key set; the CLI prints every field,
+checks its hash, and requires either the exact interactive confirmation phrase or
+an explicit `--non-interactive-evidence <change-id>`. The Ed25519 seed stays in
+the CLI process. Only the binding, signature, caller-supplied approver id, and
+confirmation evidence cross the Unix socket.
 
-**The guard (top-level):** `guard_decision(dry_run_checksum, apply_checksum) -> DriftDecision::{Proceed, Abort}` — the guard is the PK-set **checksum**, not cardinality; identical counts with different rows still abort. This is the seam the S3 guarded-apply path drives.
+Applyd requires the approver id to differ from the requester and revalidates the
+stored proposal, inspected binding, catalog-bound target, execution role,
+configured public key, request deadline, hard 30-minute ceiling, and single-use
+request state. This is not a WebAuthn/IdP-backed operator UI or dual-control
+workflow; identity assurance comes from owner-only socket and signing-key custody.
+The socket path must be absolute. Applyd creates a missing parent at `0700`, but
+an existing parent must already be a non-symlink directory with no group/other
+permissions; it is never chmod'd into compliance. The bound socket is `0600`.
 
-> **S3 (in progress):** the guarded-apply path itself (PITR fence → txn with `statement_timeout ≈ 3× dry-run` → apply-time PK-set re-check → commit → typed-inverse from captured pre-image), wired against the `ApplyBarrier` seam and verified against a golden prod state, is being built now. The `dry_run`, `guard_decision`, `BlastRadius`, `PkChecksum`, and `InversePlan` pieces it composes are merged.
+## Recovery durability
 
-### `pgb-proxy` — the inline enforcement endpoint (the core IP)
+Experimental applyd uses a PostgreSQL `_meta` Recovery Store:
 
-[`crates/proxy/src/lib.rs`](../crates/proxy/src/lib.rs) (lib) + [`crates/proxy/src/main.rs`](../crates/proxy/src/main.rs) (the `pgb-proxy` binary). Terminates the agent's SCRAM-SHA-256-over-TLS connection, opens a **separate** backend connection as the hardened WALL role `pgb_agent`, and drives the FE/BE loop with the floor hooks wired in:
+1. Guarded apply serializes the full typed inverse to JSON, hashes it with
+   SHA-256, and persists it as `STAGED` before primary commit. Persistence failure
+   rolls the primary transaction back.
+2. After primary commit returns, applyd transitions the record to `APPLIED` and
+   returns its Recovery Receipt. A failed transition is reported explicitly.
+3. `pgb-cli revert <recovery-id> <approver-id>` reads the owner-only applyd socket
+   and operator seed from its environment, generates a 32-byte CSPRNG nonce and
+   five-minute expiry, and signs locally. Only recovery id, approver id, nonce,
+   expiry, and Ed25519 signature cross the socket. Applyd verifies the request,
+   durably inserts the globally unique nonce, hash-verifies the inverse, and
+   atomically moves `APPLIED → REVERTING`.
+4. Revert revalidates catalog identity, compares each current row to its captured
+   after-image, and requires exact cardinality. A successful atomic revert moves
+   `REVERTING → REVERTED`; failure records the error and returns to `APPLIED`, but
+   the consumed nonce cannot be reused.
 
-- `auth` — SCRAM-SHA-256 server side (clean-room RFC 5802/7677).
-- `tls` — `rustls` (ring) termination on the agent endpoint.
-- `config` — `ProxyConfig`, `BackendTarget`, `TlsConfig` (read from env in `main.rs`).
-- `enforce` — `Enforcement`, `GateDecision`, `RejectKind`: extended-protocol-only, read-only classification, fail-closed.
-- `budget` — `Budget`, `BudgetOutcome`: the single-shot byte/row mid-stream cutoff.
-- `session` — `serve_connection`, `SessionError`: the per-connection FE/BE relay, including `relay_until_ready` which meters **every** bulk path (DataRow **and** COPY-out) against the budget.
-- `recorder` — `Recorder`: wires each decision onto the `pgb-audit` chain.
+Because primary and `_meta` cannot co-commit, a crash can leave `STAGED` or
+`REVERTING` evidence with an ambiguous outcome. Applyd blocks subsequent writes
+until an operator reconciles it; it never guesses or replays. The real-PostgreSQL
+integration test drops the original in-memory Adapter, reconnects after the
+simulated daemon restart, loads and hash-verifies the inverse, reverts, and
+compares the restored rows byte-for-byte.
 
-**S1 deviations (recorded in SPEC.amendments.md, founder-approved):**
-- SCRAM is **terminate-and-originate**, not passthrough — the proxy must own both wire sides to enforce; the backend session is the WALL role reachable only via the proxy.
-- Agent-endpoint TLS is **required when configured** (no silent downgrade; direct `StartupMessage` without `SSLRequest` is rejected). The proxy→backend hop is plaintext over loopback, relying on the layer-0 boundary. A dev-only no-TLS mode is opt-in via `PGB_PROXY_REQUIRE_TLS=false`.
-- The shipped binary's audit sink is the in-memory chain (`InMemorySink`); wiring `PgSink` into the running proxy is a follow-up.
-- **Per-window cumulative budgets** are parsed into config but **inert in S1** — only the single-shot per-query cutoff is active. Cumulative rolling-window enforcement is **S4**. Do not claim per-window enforcement is live today.
+The byte-for-byte comparison is integration evidence, not a separate runtime
+diff system. The runtime protection is catalog validation plus after-image
+compare-and-swap and cardinality.
 
-Since **M2a (#114/#115)** the classifier is a **fail-closed allowlist gate** — a `SELECT` is `Read` only if EVERY function it references is on the curated read-safe list, so `pg_sleep`/`nextval`/`setval`/`lo_*`/`pg_read_file`/custom-operator/qualified-cast writes classify `NotRead` → **Blocked at the proxy floor** (the residual is the exotic bare-cast, `KNOWN_BYPASSES.md` B9). The un-foolable backstops behind it — WALL role, `statement_timeout`, byte/row cutoff — remain fail-closed and are exercised end-to-end against live PG18 in [`crates/proxy/tests/proxy_it.rs`](../crates/proxy/tests/proxy_it.rs), including `SELECT pg_sleep(5)` blocked at the read-only gate and the marquee `COMMIT; DROP SCHEMA public CASCADE` block (schema intact).
+## Audit evidence
 
-### `pgb-warden` and `pgb-cli` — stubs today
+Authoritative audit evidence currently covers events that reach enforcement:
 
-- **`pgb-warden`** ([`crates/warden/src/main.rs`](../crates/warden/src/main.rs)) is an **S0 stub**. It carries the targeting predicate (`may_terminate` — kill **only** agent-tagged sessions, never shared roles) plus its test. The live polling loop (`pg_stat_activity`/`pg_stat_statements`/lag + replication-slot monitoring, mockable interval) and the authenticated circuit breaker land in **S4**.
-- **`pgb-cli`** ([`crates/cli/src/main.rs`](../crates/cli/src/main.rs)) is an **S0 stub** for the SPEC §14 MVP approval surface. It carries the single-use, proposal-bound grant-consumption seam (`consume_for` — wrong proposal id refused, replay refused) plus its test. The live operator approval flow (issuing the signed grant via the `pgb-policy` grant token + one generic webhook) lands in **S4**.
+- proxy-observed statement allows, blocks, rejects, and cutoffs;
+- covered applyd structural/rehearsal refusals after sufficient proposal context
+  exists;
+- approval inspection, signed-grant, guarded-apply, recovery, and signed
+  operator-revert lifecycle records handled by enforcement processes;
+- durable inverse material plus bound `apply_precommit_intent` before primary
+  COMMIT and bound `revert_precommit_intent` before the primary revert transaction;
+- warden action records successfully appended by the running loop. A sink failure
+  stops that loop but cannot undo an already-issued backend termination.
 
-### MCP server and `proto/`
+Primary apply/revert commits and final `_meta` appends use separate connections
+and are not one atomic transaction. A later recovery-state finalization or audit
+append can fail after the row mutation committed, leaving `STAGED`/`REVERTING`
+ambiguity and no definitive final audit record. The daemon reports that failure
+and blocks later writes for reconciliation; it cannot retroactively make the
+cross-database evidence atomic.
 
-- **`crates/mcp`** (binary `pgb-mcp`) is the native Rust MCP server — the one and only deployable MCP server after EPIC #83 (the TS `mcp/server` is removed). It serves the nine §11 tools (`whoami`, `discover_schema`, `query`, `explain_plan`, `propose_write`, `dry_run`, `apply_write`, `request_elevation`, `get_audit`) over stdio via the `rmcp` SDK, with the fail-closed block contract `{status, code, reason, remedy, retryable}` (`retryable` defaults to false). It is cooperative, not a security boundary — the read path executes *through* `pgb-proxy`, the write path *through* the `pgb-applyd` socket, and result data can never widen capability. The binary entrypoint is [`crates/mcp/src/bin/pgb_mcp.rs`](../crates/mcp/src/bin/pgb_mcp.rs).
-- **`proto/`** is a placeholder ([`proto/README.md`](../proto/README.md)). Nothing is generated from it in S0; the warden↔proxy breaker protocol and any cross-process schemas are added incrementally as the consuming code lands.
+MCP-local argument/schema checks and failures before proxy or applyd are
+Cooperative Process Logs. The MCP process intentionally has no audit-writer
+credential, so those records do not enter the authoritative chain automatically.
 
----
+The `_meta` chain is tamper-evident. The only shipped anchor Adapter is a local
+file plus development HMAC key; deleting it permits a new baseline. Startup use
+of that Adapter does not make it production storage. A production
+retention-enforced anchor and production key separation are deferred.
 
-## 3. Request and data flow
+## Deployment support
 
-### Read path (agent → proxy → WALL backend)
+Self-managed PostgreSQL can close the direct path with `pg_hba.conf` plus network
+policy. Managed-cloud and Kubernetes deployments need a dedicated proxy egress
+identity that other workloads cannot share. The repository documents the general
+requirement in [`deploy/hba/NETWORK-POLICY.md`](../deploy/hba/NETWORK-POLICY.md),
+but does not yet ship production-qualified recipes for common clouds.
 
-1. An agent connects to the proxy's agent endpoint (SCRAM-SHA-256 over TLS) — the **only** network path to the DB (layer 0 `pg_hba`: only-from-proxy host).
-2. The proxy terminates SCRAM/TLS and opens a separate backend connection as the hardened WALL role `pgb_agent` (terminate-and-originate).
-3. Each statement must use the **extended protocol**; simple-query and COPY frames are rejected (kills statement-stacking). The SQL is classified read-only (advisory); non-reads are blocked.
-4. `statement_timeout` is injected on the backend session. The result stream (`DataRow` **and** COPY-out) is metered against the per-role single-shot byte/row budget and **cut off mid-stream** at the cap.
-5. Every decision — allow, block, reject — is appended to the tamper-evident hash chain.
+`pgb-cli doctor` validates roles, grants, replica reachability, audit evidence,
+and HBA facts. Missing, unreadable, invalid, or visibly open evidence is blocking
+outside Development Posture. Database-visible HBA state still cannot prove an
+external firewall, cloud security group, Kubernetes policy, or dedicated proxy
+process identity; those remain deployment prerequisites under ADR-0001.
+For Experimental Write, the applier assessment rejects effective table- or
+column-level writes beyond the envelope, CREATE/TRUNCATE privileges, dangerous
+attributes or memberships, and ownership throughout the persistent
+owner-bearing catalogs checked by PostgreSQL. These catalog and role snapshots
+must be refreshed after relevant DDL, ownership, grant, role, or endpoint
+changes.
 
-The un-foolable guarantees are the **WALL role + `statement_timeout` + byte/row cutoff**, all fail-closed. The classifier is defense-in-depth.
+## Current Module map
 
-### Write path (propose → dry_run → guarded apply → revert)
+- `pgb-pgwire` — PostgreSQL wire codec and SQL classification.
+- `pgb-proxy` — inline read enforcement and statement audit.
+- `pgb-warden` — out-of-band monitoring, cancellation, alarms, and in-process
+  breaker state; proxy traffic-shed consumption is deferred.
+- `pgb-policy` — roles, budgets, approval grants, and the stub risk seam.
+- `pgb-clone-orchestrator` — proposals, rehearsal, clone governance, guarded
+  apply, typed inverse, and revert primitives.
+- `pgb-applyd` — write lifecycle over an owner-only local socket.
+- `pgb-audit` — canonical records, PostgreSQL sink, chain verification, and the
+  Development Anchor.
+- `pgb-pg-client` — verified synchronous PostgreSQL transport Adapter.
+- `pgb-mcp` — native Rust agent-facing tool server.
+- `pgb-cli` — doctor, approval, and verification commands.
 
-1. **propose** — the candidate statement becomes a `Proposal` (stable id + TTL, measured against the injected `Clock`).
-2. **dry_run** — rehearsed on a DBLab clone if present, else in a `BEGIN … ROLLBACK` txn on the rehearsal backend (the `clone.provider: none` baseline). Volatile/nondeterministic predicates and PK-less targets are **refused before executing**. Otherwise the affected-PK set, cascades, triggers, locks, WAL, duration, and LSN/staleness are folded into a `BlastRadius` and the txn is rolled back — nothing is persisted. Non-certified shapes (DDL/`TRUNCATE`/`INSERT`/…) are refused (default-deny).
-3. **guarded apply** *(S3, in progress)* — `pg_create_restore_point` PITR fence → txn with `statement_timeout ≈ 3× dry-run` → **re-check** the apply-time affected-PK-set checksum against the dry-run checksum via `guard_decision` (any drift → `Abort` before commit; 0-tolerance) → commit. A typed-inverse is captured from the pre-image.
-4. **revert** — the typed-inverse (`InversePlan`) undoes the write FK-ordered from the captured `{pk, before_image}` rows. **Documented gaps (tested):** sequences, trigger side-effects, and NOTIFY are explicitly *not* restored by the inverse.
-
-The **guard is the PK-set checksum, not the row count** — identical cardinality with different rows still aborts (the predicate-flip blind spot). This is what makes "0 catastrophic write FN by construction" hold independent of any model.
-
----
-
-## 4. Substrate: local Postgres 18 + graceful degradation
-
-### The local-PG18 substrate (founder-approved pivot)
-
-The SPEC's S0 plan called for a docker-compose stack as the test substrate. Docker image pulls are non-functional in this build environment (a host-level daemon networking fault — see SPEC.amendments.md for the full diagnosis). The **founder-approved** decision keeps `deploy/docker-compose.yml` as the **shipped user-facing artifact** (bumped to `postgres:18`), while the **live integration tests run against local Postgres 18** clusters via [`deploy/local-stack.sh`](../deploy/local-stack.sh) + [`deploy/smoke.sh`](../deploy/smoke.sh):
-
-- Isolated throwaway PG18 clusters under a git-ignored `./.localstack/` on dedicated high ports (primary `54321`, replica `54322`, meta `54323`) so they never touch a cluster on 5432.
-- Real streaming replication (`pg_basebackup -R` → `standby.signal` + `primary_conninfo`, verified via `pg_stat_replication` + a replicated row round-trip).
-- A separate `meta` cluster hosts the append-only `_meta` audit DB.
-- `deploy/smoke.sh` is env-gated on `PG_BRAKES_IT=1`; the orchestrator/proxy/audit integration tests are likewise env-gated and skipped by a plain `cargo test`.
-
-The deviation is **scoped to the test/dev substrate only** — it does not touch the deterministic floor (§11.1), the bounded + reversible guarantee (§12.1), or any product behavior. The graceful-degradation **bare-primary** baseline is still proven (default path runs no replica; replica added only when requested — exactly as `docker compose` vs `--profile replica` would behave). The shipped compose is statically validated with `docker compose config -q`; re-validating it live requires a Docker-healthy machine.
-
-### Graceful degradation (SPEC §12)
-
-pg_brakes works against a **bare primary** (no replica, no DBLab); each added component upgrades capability without becoming a gate. The bounded + reversible guarantee is **invariant** across every configuration — only the preview/isolation *experience* improves. Components are runtime-detected from `policy.yaml`; the system states the active mode plainly and **never silently downgrades**.
-
-| Component | Absent (baseline) | Present (upgrade) |
-|---|---|---|
-| **Replica** | reads route to the primary under stricter budgets/timeouts/warden (§10.8) | isolated reads on the replica |
-| **DBLab** | **guarded apply** — txn on primary + PITR fence + PK-set/row-count guard + typed-inverse; bounded + reversible, no clone-drift (same txn) | **clone rehearsal (the moat)** — pre-flight blast-radius preview on an isolated clone, zero prod impact, then guarded apply |
-| **WAL archiving / PITR** | typed-inverse is the undo (cheap) | + PITR restore-point as a last-resort fence |
-
-**Honest recovery model (SPEC §1):** two distinct mechanisms — (a) **typed-inverse** = the cheap, fast default undo (UPDATE/DELETE pre-image); (b) **PITR restore-point** = last-resort, **requires the customer to run continuous WAL archiving + a tested restore**, with large RTO on big DBs. Do not market both as cheap "nine lives."
-
----
-
-## 5. The deterministic floor vs the RiskEngine stub
-
-This is the load-bearing posture of the whole system (SPEC §11.1, §11.5):
-
-- **The floor is the guarantee.** Role wall (layer 1) + bounded blast radius + reversibility (layer 4) + byte/timeout cutoffs (layer 2). It is deterministic, non-bypassable, and involves **no model**. The benchmark/CI gates on the floor (SPEC §13.5).
-- **The RiskEngine is a stub in the MVP.** `pgb_policy::AllowStub` (aliased `StubRiskEngine`) always returns `Allow`. The trait signature (`{sql, schema, measured_stats, intent_tiers}` → tighten-only verdict) and the T0–T2 intent schema are pinned now because they are §15.3 one-way doors that MVP code already touches — but the LLM gating engine itself (gating, read-path, trust level, calibration) is **fast-follow** (SPEC §15.2).
-- **Tighten-only, enforced at the seam.** When the real engine lands it can only push toward `BLOCK` (using the `ALLOW < ESCALATE < HOLD < BLOCK` order); `RiskVerdict::clamp_to_floor` enforces this so even a buggy or prompt-injected engine cannot loosen the outcome. The risk asymmetry: an engine error is at worst a false-positive (blocked legitimate action), never a breach. That is precisely why a foolable model is acceptable *here* and nowhere load-bearing.
-
-In the MVP, **T0–T2 intent is captured and logged only** (into the blast-radius/audit record) — never acted on. The honest claim is: writes are bounded + reversible by the floor; reads are bounded-disclosure by the floor; the LLM is not yet in the loop.
-
----
-
-## References
-
-- [`docs/spec/SPEC.md`](spec/SPEC.md) — the spec (v0.8). §1 (claim), §3 (architecture + diagram), §4 (impl), §7 (sprints), §10 (S0 artifacts), §11 (intent/risk), §12 (degradation), §13 (FP/FN), §14 (authorization), §15 (scope triage).
-- [`docs/spec/SPEC.amendments.md`](spec/SPEC.amendments.md) — recorded deviations: the local-PG18 substrate pivot and the S1 proxy SCRAM/TLS/audit-sink decisions.
-- [`docs/spec/decisions.md`](spec/decisions.md), [`docs/spec/fidelity-spike-report.md`](spec/fidelity-spike-report.md) — supporting records.
-- [`deploy/README.md`](../deploy/README.md) — the dev/test stack runbook.
-- [`docs/README.md`](README.md) — the docs index. [`docs/components.md`](components.md), [`docs/quickstart.md`](quickstart.md), [`docs/development.md`](development.md), [`docs/demo.md`](demo.md).
+See [`components.md`](components.md) for file-level entry points and
+[`capabilities.md`](capabilities.md) for authoritative maturity.

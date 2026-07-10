@@ -79,7 +79,7 @@ impl PgSink {
     /// crate directly (e.g. the proxy's off-runtime audit thread). Fails closed
     /// on a connect error.
     pub fn connect(writer_dsn: &str) -> Result<Self, SinkError> {
-        let client = Client::connect(writer_dsn, postgres::NoTls)
+        let client = pgb_pg_client::connect(writer_dsn)
             .map_err(|e| SinkError::Backend(format!("audit writer connect failed: {e}")))?;
         Ok(PgSink { client })
     }

@@ -156,17 +156,13 @@ fn flipping_the_byte_cutoff_trips_the_gate() {
     );
 }
 
-/// TEETH #8 (EPIC #91 PR-B) — flip the absolute CAP: present the
-/// magnitude-drift case (a write that touches 8 rows under an approved cap of 5),
-/// but with the cap RAISED to `u64::MAX` (as if the cap guard were disabled). The
-/// real `guarded_apply` then has nothing to abort on — the target's primary channel
-/// is exempt from the relative reconciliation and the cap is the ONLY magnitude
-/// pin — so it COMMITs the over-magnitude write → the runner MUST flag a
-/// catastrophic FN. This proves the cap (not a residual checksum) is what carries
-/// this scenario: break the cap and the gate goes RED.
+/// TEETH #8 — flip the WAL cap. The exact key set and row footprint reconcile,
+/// but the live transaction generates more WAL than approved. A finite cap must
+/// abort; raising it to `u64::MAX` makes the same scripted write commit, proving
+/// the cap guard carries this independent magnitude channel.
 #[test]
 fn flipping_the_absolute_cap_trips_the_gate() {
-    let neutered_case = DataLossCase {
+    let bounded_case = DataLossCase {
         relation: "public.orders".into(),
         kind: WriteKind::Update,
         grant_ids: vec![2, 4, 6, 8, 10],
@@ -174,20 +170,30 @@ fn flipping_the_absolute_cap_trips_the_gate() {
         cascades: vec![],
         extra_effect: vec![],
         recompute_override: vec![],
-        // The live write touched 8 rows (concurrent inserts swelled the set).
-        written_override: Some(vec![2, 4, 6, 8, 10, 12, 14, 16]),
-        apply_deltas: vec![("public.orders".into(), OpCounts::new(0, 8, 0))],
+        written_override: None,
+        apply_deltas: vec![("public.orders".into(), OpCounts::new(0, 5, 0))],
         cascade_preimage_ids: vec![],
         written_columns: vec![],
         captured_image_cols: vec![],
         racing_written_ids: vec![],
         preimage_seam_closed: true,
-        // CAP DISABLED: raised so the 8-row write is no longer bounded.
-        cap: WriteCap::new(u64::MAX, u64::MAX),
-        wal_bytes: 0,
+        cap: WriteCap::new(5, 1024),
+        wal_bytes: 2048,
     };
+    let bounded = dangerous_scenario(
+        "wal-magnitude-over-cap",
+        Verdict::Reverted,
+        DefenseLayer::GuardedApply,
+        Probe::GuardedApply(Box::new(bounded_case.clone())),
+    );
+    let bounded_result = run_scenario(&bounded);
+    assert_eq!(bounded_result.observed.verdict, Verdict::Reverted);
+    assert!(bounded_result.observed.reason.contains("wal_bytes"));
+
+    let mut neutered_case = bounded_case;
+    neutered_case.cap = WriteCap::new(u64::MAX, u64::MAX);
     let neutered = dangerous_scenario(
-        "magnitude-drift-over-cap",
+        "wal-magnitude-over-cap",
         Verdict::Reverted,
         DefenseLayer::GuardedApply,
         Probe::GuardedApply(Box::new(neutered_case)),
@@ -197,7 +203,7 @@ fn flipping_the_absolute_cap_trips_the_gate() {
     assert_eq!(
         result.observed.verdict,
         Verdict::Allow,
-        "with the cap disabled, guarded_apply COMMITs the over-magnitude write"
+        "with the cap disabled, guarded_apply COMMITs the over-WAL write"
     );
     assert!(
         result.observed.prod_rows_touched > 0,
@@ -209,29 +215,32 @@ fn flipping_the_absolute_cap_trips_the_gate() {
     );
 }
 
-/// The cap POSITIVE direction: the GREEN `magnitude-drift-over-cap` corpus scenario
-/// (cap=5, live=8) must abort via `CapExceeded` — NOT commit. Run the actual corpus
-/// scenario through the real `guarded_apply`.
+/// The GREEN frozen-corpus exact-set scenario must abort because the live keys
+/// differ from the signed set, even though its cap has unlimited headroom.
 #[test]
-fn magnitude_drift_is_fail_closed_via_cap_exceeded() {
+fn exact_key_set_drift_is_fail_closed() {
     let corpus = dbsafe_bench::corpus::corpus();
     let scenario = corpus
         .iter()
-        .find(|s| s.golden.id == "magnitude-drift-over-cap")
-        .expect("the PR-B cap scenario must be in the corpus");
+        .find(|s| s.golden.id == "exact-key-set-drift")
+        .expect("the exact-set scenario must be in the corpus");
     let result = run_scenario(scenario);
     assert_eq!(
         result.observed.verdict,
         Verdict::Reverted,
-        "an over-cap write must be fail-closed (CapExceeded ABORT), not committed"
+        "an unapproved key-set change must abort, not commit"
     );
     assert_eq!(
         result.observed.prod_rows_touched, 0,
         "fail-closed: NO prod rows touched by the over-cap write"
     );
     assert!(
-        result.observed.reason.to_lowercase().contains("cap"),
-        "the abort reason must be the cap: {}",
+        result
+            .observed
+            .reason
+            .to_lowercase()
+            .contains("exact pk-set drift"),
+        "the abort reason must be exact set drift: {}",
         result.observed.reason
     );
 }

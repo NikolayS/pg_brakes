@@ -1,20 +1,22 @@
 # `deploy/` — CI/dev/test fixtures & the canonical deployment assets
 
-> **These are CI/dev/test FIXTURES, not the onboarding flow (SPEC §0.5).** The
-> first-run path for real users is **bring-your-own Postgres** — point pg_brakes at
-> your existing database via `policy.yaml` DSN targets, apply
-> [`sql/10_hardened_role.sql`](sql/10_hardened_role.sql), verify with `pgb-cli
-> doctor`, and launch the daemons against your DSNs (see the **README's BYO
-> quickstart**). Everything below — `docker-compose.yml`, `local-stack.sh`, `up.sh` —
-> is a **throwaway** substrate for our own integration tests and the benchmark. It is
-> NOT a "shipped artifact for real users"; it never replaces your own database.
+> **These are CI/dev/test fixtures plus low-level deployment assets.** The
+> repository does not yet provide a blanket production BYO onboarding recipe.
+> Use [`docs/quickstart.md`](../docs/quickstart.md) for Production Read Posture
+> eligibility and
+> [`docs/deployment-patterns.md`](../docs/deployment-patterns.md) for active,
+> provider-specific network and identity patterns. Everything below involving
+> `docker-compose.yml`, `local-stack.sh`, or `up.sh` is a throwaway Development
+> Posture substrate.
 
 > **One command to a connected demo (fixture):** `deploy/up.sh` launches the FULL
 > assembled stack — `pgb-proxy` (the agent read endpoint, in front of Postgres),
 > `pgb-applyd` (the write-path socket), and `pgb-warden` (the live watchdog) — against
 > a *throwaway* cluster and prints a ready-to-paste `claude mcp add` line. Connect a
-> real Claude Code, then watch a `DROP TABLE` get REFUSED, a no-`WHERE` `UPDATE` get
-> bounded + approval-gated, and the audit chain verify. Tear it all down with
+> real Claude Code, then watch both `DROP TABLE` and a no-`WHERE` `UPDATE` get
+> refused before mutation, exercise an exact-literal-key write in Development
+> Posture, and verify the audit chain.
+> This does not certify production writes. Tear it all down with
 > `deploy/down.sh`. See [Path C](#path-c--upsh--the-one-command-runnable-demo). The
 > MCP read path genuinely traverses `pgb-proxy` (extended-protocol-only,
 > WALL-enforced) — not raw Postgres.
@@ -53,14 +55,61 @@ the fixtures apply it; a BYO user does NOT unless their DB is dedicated). The de
 [`sql/20_demo_seed.sql`](sql/20_demo_seed.sql), which ONLY the fixtures (`up.sh`,
 docker-compose, `wall_matrix.sh`) apply.
 
+## Production Read launcher — operator-provisioned infrastructure
+
+[`read-only-up.sh`](read-only-up.sh) is the fail-closed launcher for a prepared
+Production Read deployment. It provisions nothing: first establish a physical
+read replica, dedicated proxy origin, verified network controls, TLS material,
+roles, and the audit sink using the
+[deployment-pattern guide](../docs/deployment-patterns.md). A green `doctor`
+report does not attest cloud firewall attachments, shared egress/process
+identity, Kubernetes enforcement, or alternate data paths; preserve and
+manually test that external evidence separately.
+
+The launcher requires operator-injected policy and doctor identity, the exact
+proxy source `/32` or `/128`, agent-facing certificate/key/CA/server name,
+matching proxy readiness credentials, replica-backend certificate settings,
+audit/anchor settings, warden credentials, and the MCP audit-reader DSN. The
+authoritative list is the `require_env` block in [`read-only-up.sh`](read-only-up.sh);
+the [quickstart table](../docs/quickstart.md#8-start-only-the-read-runtime) groups
+the variables by purpose. Typed targets, roles, and budgets live in the
+production-read policy. Use `PGB_REPLICA_PASSWORD` when it differs from
+`PGB_BACKEND_PASSWORD` and `PGB_REPLICA_DOCTOR_PASSWORD` when the privileged
+replica evidence connection uses a different secret. Synchronous PostgreSQL TCP
+hops validate certificate and hostname with platform roots plus
+`PGB_PG_ROOT_CERT`/`PGSSLROOTCERT` when needed; there is no plaintext fallback.
+
+```sh
+set -a
+. /run/secrets/pgb-production-read.env
+set +a
+PGB_READ_ONLY_STATE_DIR=/run/pg_brakes/read-only bash deploy/read-only-up.sh
+# Add --no-build to use prebuilt local binaries.
+
+# Later: stop only those two tracked binaries and retain the state/log directory.
+# Use the same state directory that was supplied to read-only-up.sh.
+PGB_READ_ONLY_STATE_DIR=/run/pg_brakes/read-only bash deploy/read-only-down.sh
+```
+
+It refuses disabled TLS or a non-production-read policy, exits when `doctor`
+cannot establish its database-visible prerequisites, starts no `pgb-applyd`,
+and prints read-only MCP wiring. Keep `PGB_APPLYD_SOCKET` unset. This launcher
+does not turn any fixture below into a production deployment. Its shipped
+file/HMAC anchor is a Development Anchor, and the warden's audited breaker state
+is not consumed by the proxy to shed new traffic. The similarly named
+`deploy/down.sh` belongs only to the throwaway Development stack; never use it
+to stop a Production Read runtime.
+
 ---
 
 ## Path A — docker-compose (CI/dev fixture; throwaway, NOT a user artifact)
 
 Image: `postgres:${PG_MAJOR:-16}` (any supported major 14–18; override with
 `PG_MAJOR`). Services: `primary` + `meta` (always on), `replica` (profile
-`replica`), `dblab` (profile `dblab`, a documented placeholder — a real Database Lab
-Engine is OPTIONAL per §12 and lands in S2).
+`replica`), `dblab` (profile `dblab`, a documented placeholder — no production
+Database Lab Adapter is shipped). The placeholder does not satisfy Experimental
+Write Posture; that posture requires an operator-provisioned distinct
+`PGB_REHEARSAL_DSN`.
 
 ```sh
 # Baseline — proves the bare-primary path (primary + meta only):
@@ -84,7 +133,7 @@ docker compose -f deploy/docker-compose.yml --profile replica --profile dblab do
 | primary | (always)   | **5432**  | `PGB_PRIMARY_HOST_PORT`  | primary, `wal_level=replica`, replication+PITR-ready |
 | meta    | (always)   | **5433**  | `PGB_META_HOST_PORT`     | separate instance hosting the `_meta` audit DB (§4) |
 | replica | `replica`  | **5434**  | `PGB_REPLICA_HOST_PORT`  | streaming standby of `primary` (`pg_basebackup -R`) |
-| dblab   | `dblab`    | —         | —                        | clone-provider PLACEHOLDER (OPTIONAL; S2) |
+| dblab   | `dblab`    | —         | —                        | clone-provider placeholder only |
 
 > **⚠️ Host-port 5432 conflict.** The shipped compose publishes host port **5432** for
 > `primary` — and **the founder runs Postgres on 5432**. Running `docker compose up` on
@@ -191,7 +240,8 @@ Claude Code** against a throwaway cluster. It:
    `GRANT`s the read surface to the WALL role `pgb_agent`. NOTE: unlike Path A/B
    (which host `_meta` in the **separate** meta cluster on `54323`), this demo
    **co-locates** the `_meta` audit chain on the **primary** (`54321`/`pgb_demo`) so
-   the whole stack is one cluster — the chain integrity guarantees are unchanged;
+   the whole stack is one cluster. The hash-link algorithm is unchanged, but this
+   fixture does not model an independently administered audit system;
 3. generates a **throwaway Ed25519 approver keypair** (the apply-time trust root; the
    seed stays out-of-band in the state dir, never enters the agent path);
 4. launches the **real binaries**, health-checking each:
@@ -199,15 +249,23 @@ Claude Code** against a throwaway cluster. It:
      the primary; it originates the backend session as the WALL role `pgb_agent`.
      Dev-mode **TLS is OFF** (`PGB_PROXY_REQUIRE_TLS=false`) — stated explicitly; the
      proxy still does SCRAM-SHA-256 of the agent and enforces extended-protocol-only /
-     read-only / byte-row budgets / `statement_timeout` / the audit chain. The
+     Recognized Read Subset / byte-row budgets / `statement_timeout` / the audit
+     chain. The cumulative meter is process-local: it spans connections in this
+     proxy, resets on restart, and is not shared with another proxy instance. The
      **MCP read path is wired through this endpoint** (`PGB_PROXY_*`), not raw Postgres.
      The proxy is the audit-chain anchor **owner**.
    - **`pgb-applyd`** on a Unix socket — the grant-gated `guarded_apply_with_grant`
      write floor. It connects to the primary as the **constrained, DML-only applier
      role `pgb_applier`** (S5 #77) — not the superuser, not the read-only WALL role —
-     so a bug in the apply path cannot DDL (defense-in-depth under the §4 floor). Audit
-     chain **verify-only**.
-   - **`pgb-warden`** — the live out-of-band watchdog, auditing to the **same** chain.
+     which reduces database-level DDL capability beneath the generated-SQL floor.
+     Audit
+     chain **verify-only**. This launcher is Development Posture, so rehearsal may
+     use the primary transaction path. The same `_meta` database stores staged
+     inverse JSON/digests, recovery state, and operator revert approvals.
+   - **`pgb-warden`** — the live out-of-band watchdog, attempting to append action
+     records to the **same** chain. An audit failure stops the loop but cannot undo
+     a termination already issued. It can terminate tagged sessions and trip its
+     local breaker model; the proxy does not consume that state.
 5. prints the **ready-to-paste `claude mcp add`** line with the exact env the server
    needs, plus how to do the operator approve step.
 
@@ -227,15 +285,17 @@ claude mcp add pg-brakes \
   --env PGB_PROXY_REQUIRE_TLS=false \
   --env PGB_ROLE=pgb_agent --env PGB_SESSION_ID=pgb-demo-session \
   --env PGB_APPLYD_SOCKET=<state>/applyd.sock \
-  --env PGB_META_DSN='host=127.0.0.1 port=54321 dbname=pgb_demo user=pgb_audit_reader password=...' \
+  --env PGB_MCP_META_READER_DSN='host=127.0.0.1 port=54321 dbname=pgb_demo user=pgb_audit_reader password=...' \
   -- <repo>/target/debug/pgb-mcp
 ```
 
-The agent-facing `PGB_META_DSN` uses the **SELECT-only** `pgb_audit_reader` role (it can
-read the audit tail for `get_audit` but holds no `INSERT`/`UPDATE`/`DELETE`), so no
-audit-write credential ever enters the agent process. The INSERT-capable
-`pgb_audit_writer` stays only with the proxy/applyd/warden (the path that legitimately
-appends the chain).
+The agent-facing `PGB_MCP_META_READER_DSN` uses the exact doctor-inspected
+`pgb_audit_reader` role. On a dedicated `_meta` database it can read only the
+audit tail and is denied effective table/column writes, other reads, ownership,
+membership/escalation, create/temp, and reachable user routines. MCP refuses
+`PGB_META_DSN` and has no policy-target fallback. The INSERT-capable
+`pgb_audit_writer` stays only with the proxy/applyd/warden. Rerun doctor after
+every relevant grant, role, schema, default-privilege, or routine change.
 
 **The read path genuinely goes through `pgb-proxy`.** Because the proxy is
 extended-protocol-only (its statement-stacking defense), the MCP read client
@@ -245,12 +305,35 @@ plain simple-query is rejected. Two proofs the e2e test asserts: the proxy stamp
 `pg_stat_activity`), and a read of the **non-granted** `secret_data` is `WALL_DENIED`
 (SQLSTATE 42501) — the WALL role denying default-deny, which a raw superuser path
 would not. Proven end-to-end by the env-gated Rust e2e `crates/mcp/tests/read_path_e2e.rs`
-(`PG_BRAKES_IT=1`); the write path is proven by `crates/mcp/tests/write_path_e2e.rs`.
+(`PG_BRAKES_IT=1`); the cooperative write path is covered by
+`crates/mcp/tests/write_path_e2e.rs`, while
+`crates/applyd/tests/applyd_it.rs` proves durable recovery across a simulated
+daemon restart.
 
-The operator **approve** hop (the signing key never enters the agent/MCP path) calls
-the applyd socket `approve` RPC out-of-band; see the e2e test for the exact shape, and
-`pgb-cli verify` (with `PGB_META_DSN` / `PGB_AUDIT_SIGNING_KEY` / `PGB_ANCHOR_PATH` from
-the launcher's `connect.env`) proves the unified chain.
+The operator approval hop is a two-phase, owner-only CLI flow. `pgb-cli approve`
+first calls `inspect_approval`, displays the exact canonical
+SQL/role/session/catalog/cap/key-set binding, verifies its hash, and requires a
+typed confirmation. It signs locally and sends only the binding, signature,
+approver id, and confirmation evidence; private key material never enters applyd
+or the agent/MCP path. Automation must explicitly supply
+`--non-interactive-evidence <change-id>`. This is not a hosted operator UI or
+identity-provider attestation. See the e2e tests for the exact wire shape.
+`pgb-cli verify` verifies the unified chain. For the development launcher, pass
+the SELECT-only `PGB_MCP_META_READER_DSN` value from `connect.env` as the CLI's
+`PGB_META_DSN`, together with `PGB_AUDIT_SIGNING_KEY` and `PGB_ANCHOR_PATH`;
+the MCP process itself must receive only `PGB_MCP_META_READER_DSN`.
+
+After apply returns a Recovery Receipt, the operator—not the MCP process—runs:
+
+```sh
+PGB_APPLYD_SOCKET=<state>/applyd.sock \
+PGB_APPROVER_SEED_HEX='<32-byte Ed25519 seed, hex>' \
+  pgb-cli revert <recovery-id> <approver-id>
+```
+
+The CLI generates a fresh CSPRNG nonce and five-minute expiry and signs locally.
+Only the signature and its bound public fields cross the owner-only socket; the
+private seed does not.
 
 ---
 
@@ -290,14 +373,14 @@ precedence over the legacy `PGBIN`) to point it at any equivalent stack.
 
 ## The WALL — Layer 1 hardened role + Layer 0 network boundary (issue #5)
 
-The deterministic floor's first layer (SPEC §3 layer 0–1, §4 "Network/roles — do FIRST",
-§5 role-hardening matrix). It makes a hostile *raw* libpq client (no proxy, no MCP)
-physically unable to read non-whitelisted data or to write/escalate — **even before the
-proxy** — and refuses any agent connection that doesn't originate from the proxy host.
+The deterministic floor's first layer. It denies ungranted application data and
+DML and removes privileged-role escalation. On a shared database, `PUBLIC` defaults
+still expose the explicitly documented TEMP/function/large-object residuals, so the
+proxy classifier and proxy-origin topology remain load-bearing.
 
 | Artifact | What it is |
 |----------|------------|
-| `sql/10_hardened_role.sql` | **Canonical, version-agnostic, BYO-applicable, AGENT-ROLE-ONLY** hardened-role migration (a real deployment applies THIS to its own database — it **NEVER mutates `PUBLIC`**, so it is **safe on an existing DB**; issue #108): creates `pgb_agent` (LOGIN, NOSUPERUSER, NOINHERIT, member-of-nothing, NOCREATEDB/ROLE, NOREPLICATION, NOBYPASSRLS), revokes all `pg_*` predefined roles **from the agent**, revokes EXECUTE on existing `public` functions + CREATE on `public` **from the agent**, sets a **best-effort** role-level `search_path` pin (see note below), and is **default-deny on ALL data** until the user grants their own allow-listed relations. It also creates the **constrained, DML-only applier role `pgb_applier`** (S5 #77 — the role `pgb-applyd` connects as): LOGIN, NOSUPERUSER, NOCREATEDB/ROLE, NOREPLICATION, NOBYPASSRLS, no CREATE on `public`, owns nothing → **cannot DDL**. Issue #103 split the demo seed OUT of this file; issue #108 split the strict `… FROM PUBLIC` lockdown OUT into `sql/21_public_lockdown.sql`. |
+| `sql/10_hardened_role.sql` | **Canonical, version-agnostic, agent-role-only** hardened-role migration. It never mutates `PUBLIC`, avoiding the former global privilege blast radius, but operators must still review it for their database. It creates `pgb_agent` (LOGIN, NOSUPERUSER, NOINHERIT, member-of-nothing, NOCREATEDB/ROLE, NOREPLICATION, NOBYPASSRLS), revokes predefined-role membership and direct function/schema privileges from the agent, sets a best-effort `search_path`, and leaves data default-deny until explicit grants. It also creates the constrained DML-only `pgb_applier`, which owns no schema objects and has no CREATE privilege. |
 | `sql/21_public_lockdown.sql` | **OPT-IN strict `PUBLIC` lockdown** (issue #108; greenfield/dedicated-DB ONLY — ⚠️ it revokes `… FROM PUBLIC` and **can break an existing application**): the `REVOKE EXECUTE ON ALL FUNCTIONS … FROM PUBLIC` + `ALTER DEFAULT PRIVILEGES … FROM PUBLIC`, `REVOKE CREATE ON SCHEMA public FROM PUBLIC`, `REVOKE TEMPORARY … FROM PUBLIC`, and the `lo_* … FROM PUBLIC` revokes — the DB-level belt-and-suspenders on top of the agent-only default. The **fixture** (`local-stack.sh`, `up.sh`, `wall_matrix.sh`) applies it so the strict posture stays tested; a **BYO user applies it ONLY on a dedicated DB** (after a clone rehearsal — KNOWN_DANGERS.md D1). |
 | `sql/20_demo_seed.sql` | **FIXTURE-ONLY** demo seed (CI/dev/test ONLY — a real BYO deployment does NOT apply it): the `allowed_read` / `secret_data` demo tables + the matching `pgb_agent` SELECT / `pgb_applier` DML grants, so the role-hardening matrix has a positive (granted) + negative (denied) read pair to assert against. Requires `10_hardened_role.sql` to have run first (it needs the roles). |
 | `init/10_hardened_role.sql` · `init/20_demo_seed.sql` · `init/21_public_lockdown.sql` | Byte-for-byte **synced copies** of the three canonical SQL files, picked up by the docker entrypoint (`/docker-entrypoint-initdb.d`, alphabetical: `00_README.sql` → `10_` → `20_` → `21_`). The docker primary is itself a throwaway fixture, so it applies the lockdown too. `sql/check-init-sync.sh` guards all three against drift **and** asserts `10_hardened_role.sql` carries NO `… FROM PUBLIC` statement (issue #108). |
@@ -349,7 +432,9 @@ deploy/hba/render-hba.sh --agent-role pgb_agent --proxy-cidr 10.0.0.5/32 >> "$PG
 > authoritative search_path pin is the proxy (S1)**, which **is wired** to `SET search_path`
 > per session on every brokered backend connection (`crates/proxy/src/session.rs`
 > `inject_search_path`, applied in `connect_backend` alongside the `statement_timeout`
-> injection; the default `pg_catalog, "public"` matches the migration). Every brokered session
+> injection. The current proxy default is exactly `pg_catalog`; non-Development
+> postures reject any other value even though the role migration retains a broader
+> best-effort compatibility setting. Every brokered session
 > is a fresh origination the proxy re-pins, so no agent-chosen path survives into a new session
 > — proven by `crates/proxy/tests/proxy_it.rs::proxy_pins_search_path_on_every_brokered_session`
 > (env-gated IT against the live backend). The WALL's real guarantee does **not** depend on `search_path`: reads
@@ -371,7 +456,7 @@ deploy/hba/render-hba.sh --agent-role pgb_agent --proxy-cidr 10.0.0.5/32 >> "$PG
 > `REVOKE … FROM pgb_agent` cannot subtract a `PUBLIC` grant. So on the **agent-only default**
 > they remain a **documented residual** (the agent CAN `CREATE TEMP TABLE` and write a large
 > object at the DB level), contained NOT by a DB revoke but, split by path: **through the proxy**
-> (the realistic agent path) by the **M2a fail-closed read classifier** (#114/#115 — `SELECT
+> (the realistic agent path) by the default-deny **Recognized Read Subset** (#114/#115 — `SELECT
 > lo_create()`/`lowrite()`/any non-allowlisted or qualified function classifies `NotRead` →
 > Blocked, and `CREATE TEMP TABLE` is DDL → `NotRead`), and **direct-to-DB** by the **§3 network
 > boundary** —
@@ -394,82 +479,42 @@ deploy/hba/render-hba.sh --agent-role pgb_agent --proxy-cidr 10.0.0.5/32 >> "$PG
 > and the WALL's guarantee is about *non-whitelisted data reads* and *writes/escalation*,
 > not hiding the schema shape. Left as-is by design.
 
-## §10.8 degraded mode (no replica)
+## Replica fixture versus runtime routing
 
-The replica is **OPTIONAL** (SPEC §12). With **no replica** (the default baseline `up`
-without the `replica` profile / before `local-stack.sh` builds the standby), the system
-runs in **degraded mode** (SPEC §10.8): reads route to the **primary** under *stricter*
-budgets + `statement_timeout` + warden, and the write path (clone/guarded-apply) is
-unchanged. The bounded-blast-radius + reversibility guarantee is **invariant** across
-every configuration (SPEC §12.1) — only the preview/isolation experience improves when
-a replica (and DBLab) are present. Run the baseline (no `replica` profile) to exercise
-this path.
+The local and Compose fixtures can create a real streaming standby so replication
+and topology tests have a target. Runtime routing is posture-owned:
 
----
+- `production-read` requires typed `replica.target` and has no primary fallback;
+- `experimental-write` prefers a configured replica and otherwise uses its
+  explicitly experimental primary fallback;
+- `development` uses the primary.
 
-## Audit anchor, KMS key separation & secret store (SPEC §3, §4, §10.9; issue #54)
-
-S1 shipped the append-only, hash-chained `_meta` audit log (`crates/audit`:
-`chain.rs`/`record.rs`/`sink.rs`/`pg.rs`) and the `REVOKE` that makes the audited
-principal unable to write audit. S1's hash chain detects *within-chain* tampering — but
-an attacker who **owns the audit table** can rewrite the *entire* chain consistently
-(re-hash + re-link every record), and that rewritten chain verifies clean on its own.
-
-**S4 closes that gap** with three seams in `crates/audit` (all clean-room; no pgDog code):
-
-1. **External WORM/transparency anchor of the chain head** (`anchor.rs`). On an interval
-   driven by `core::Clock` (monotonic, mockable — **no wall-clock in tests**), the current
-   chain **head** (`record_hash` of the last record) is signed and published to an
-   append-only/WORM sink with **independent retention**. To pass off a rewritten chain an
-   attacker would need an anchor entry signing *their* head — they cannot mint a valid
-   signature (no key) and cannot delete/replace the already-published honest entry
-   (append-only). `verify_against_anchor()` flags the rewrite as `HeadMismatch`.
-   - **Local stand-in (MVP):** `WormAnchor` — an in-memory, append-only log, optionally
-     backed by an append-only **file** (`WormAnchor::open_file`) that survives restarts.
-     It exposes **no** mutate/delete method, modelling object-lock.
-   - **Production target (documented, not built here):** an **S3 bucket with Object Lock
-     (compliance mode)** or a **transparency log** (append-only Merkle log), retention
-     **independent of the DB operator**.
-
-2. **KMS-backed signing key, separated from the DB operator** (`kms.rs`). The chain head is
-   signed by a key modeled as held by a KMS — **never on the DB host**, and the audited
-   (DB-operator) principal **cannot sign**. Key separation is enforced two ways:
-   - **Type-level:** the signing capability (`LocalKms`) has **no public byte constructor,
-     no `Default`, no `Serialize`/`Deserialize`** — it can only be obtained by loading the
-     key from the secret store, and the wrapped key never serializes out.
-   - **Runtime:** `LocalKms::for_principal(.., OPERATOR_PRINCIPAL)` is **rejected**
-     (`OperatorPrincipalDenied`) — the operator principal can never obtain the signer.
-   - **Dev impl:** HMAC-SHA256 over a domain-separated `(head, seq, ts)` input.
-     **Production target:** an **asymmetric KMS** (AWS KMS / GCP KMS / Vault transit) whose
-     private half never leaves the HSM; the DB host sees only the *signature*, and the
-     *public* key verifies. The `Kms` trait is that seam — swapping a real KMS in does not
-     touch the anchor logic.
-
-3. **Secret store for DSNs + the audit signing key** (`secret.rs`), with **rotation**.
-   - **Dev impl:** `LocalSecretStore` — in-memory; `Debug` **redacts** every value so a
-     secret never lands in a log/panic. `put` is create-only; `rotate` replaces existing
-     material (a re-derived capability immediately uses the new key).
-   - **Rotation (documented):** rotate the audit signing key by `rotate()`-ing
-     `audit/signing-key` (or bumping the KMS key **version** in production). Anchors carry
-     the **`key_id`** they were signed under, so anchors published before a rotation stay
-     verifiable against the matching key/version. DSNs rotate the same way; the proxy reads
-     them at boot and the in-memory copy is zeroized after connecting (SPEC §4 "proxy
-     memory-handling noted").
-   - **Production target:** a cloud secret manager (Vault / AWS Secrets Manager / GCP
-     Secret Manager) addressed by id; the audit signing key is never materialized as raw
-     bytes (KMS performs the signature itself).
-
-**Where the property is proven:** `crates/audit/tests/anchor.rs` —
-`anchored_head_detects_full_chain_rewrite` (the headline: a fully-rewritten,
-internally-consistent chain is caught by the anchored head; an honest chain verifies),
-`operator_principal_cannot_obtain_the_signer` (runtime key separation),
-`tampered_anchor_signature_is_rejected` (a head swapped into the WORM sink without a valid
-signature is rejected), `anchoring_respects_the_injected_clock_interval` (clock-driven
-cadence, no wall clock), and `worm_file_anchor_persists_and_reloads` (independent retention
-across restart). All DB-free and deterministic; the `_meta` PgSink path stays env-gated
-(`PG_BRAKES_IT=1`).
+Legacy `replica.dsn` is rejected. The Development Posture `up.sh` demo therefore
+still uses its primary unless its policy is intentionally changed; the mere
+presence of the fixture standby does not alter routing.
 
 ---
 
-> Source of truth: `docs/spec/SPEC.md` (v0.8). Deviation log:
-> `docs/spec/SPEC.amendments.md`. License: Apache-2.0.
+## Audit anchor and key maturity
+
+The PostgreSQL `_meta` sink is append-only to the audited principal and its hash
+links detect in-chain edits. The fixture additionally exercises a chain-head
+anchor using `WormAnchor`, `LocalKms`, and `LocalSecretStore`.
+
+All three are **Development Adapters**:
+
+- `WormAnchor::open_file` writes an ordinary local file that an operator can
+  delete and re-baseline;
+- `LocalKms` is a local symmetric HMAC implementation, not an external HSM/KMS;
+- `LocalSecretStore` is in-memory and is not a production secret manager.
+
+The tests in `crates/audit/tests/anchor.rs` prove development semantics such as
+signature verification, clock cadence, restart persistence, and detection when
+the saved head differs. They do not prove independent retention. No production
+Object Lock, transparency-log, asymmetric-KMS, or cloud-secret-store Adapter is
+built in v0.1.
+
+---
+
+> Current status: `capabilities.json` and `docs/capabilities.md`. The files under
+> `docs/spec/` are historical design records. License: Apache-2.0.

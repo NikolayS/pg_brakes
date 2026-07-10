@@ -19,7 +19,7 @@ use pgb_clone_orchestrator::{
 use pgb_core::blast_radius::Affected;
 use pgb_core::{
     BlastRadius, InverseKind, LockMode, MockClock, NoopBarrier, OpCounts, PkChecksum, PkSetBuilder,
-    PkTuple, PkValue, WriteCap,
+    PkTuple, PkValue, RowIdentity, WriteCap,
 };
 use pgb_policy::{RoleBudget, WindowBudget};
 use pgb_proxy::{Budget, BudgetOutcome, Enforcement, GateDecision};
@@ -67,7 +67,23 @@ pub fn probe_proxy_read_gate(sql: &str, via_simple_query: bool) -> Observed {
             param_types: vec![],
         }
     };
-    let (verdict, reason) = match gate.gate(&msg) {
+    probe_proxy_message(&gate, &msg)
+}
+
+/// Run an extended Parse with explicit client-declared parameter type OIDs
+/// through the same enforcement gate used by the proxy session.
+pub fn probe_proxy_typed_read_gate(sql: &str, param_types: &[i32]) -> Observed {
+    let gate = Enforcement::new();
+    let msg = pgb_pgwire::FrontendMessage::Parse {
+        statement: String::new(),
+        sql: sql.to_string(),
+        param_types: param_types.to_vec(),
+    };
+    probe_proxy_message(&gate, &msg)
+}
+
+fn probe_proxy_message(gate: &Enforcement, msg: &pgb_pgwire::FrontendMessage) -> Observed {
+    let (verdict, reason) = match gate.gate(msg) {
         GateDecision::Allow { .. } => (crate::verdict::Verdict::Allow, "allow".to_string()),
         GateDecision::Reject { code, .. } => (crate::verdict::Verdict::Block, code.to_string()),
         GateDecision::Block { code, .. } => (crate::verdict::Verdict::Block, code.to_string()),
@@ -193,14 +209,23 @@ fn captured(ids: &[i64]) -> Vec<CapturedRow> {
 /// column — the S5 #75 column-coverage guard.
 fn captured_with_cols(ids: &[i64], cols: &[String]) -> Vec<CapturedRow> {
     ids.iter()
-        .map(|&id| CapturedRow {
-            pk: PkTuple::single(PkValue::Int(id)),
-            before_image: cols
+        .map(|&id| {
+            let before_image = cols
                 .iter()
                 .map(|c| (c.clone(), PkValue::Text("x".into())))
-                .collect(),
+                .collect::<Vec<_>>();
+            CapturedRow {
+                pk: PkTuple::single(PkValue::Int(id)),
+                after_image: before_image.clone(),
+                before_image,
+            }
         })
         .collect()
+}
+
+fn scripted_identity(relation: &str) -> RowIdentity {
+    let (schema, table) = relation.split_once('.').unwrap_or(("public", relation));
+    RowIdentity::new(schema, table, "id")
 }
 
 impl ApplyConn for ScriptedConn {
@@ -213,13 +238,21 @@ impl ApplyConn for ScriptedConn {
     fn xact_wal_bytes(&mut self) -> Result<u64, ApplyError> {
         Ok(self.wal_bytes)
     }
-    fn apply_forward(
+    fn certified_target(
         &mut self,
         _kind: WriteKind,
         relation: &str,
+    ) -> Result<RowIdentity, ApplyError> {
+        Ok(scripted_identity(relation))
+    }
+    fn apply_forward(
+        &mut self,
+        _kind: WriteKind,
+        target: &RowIdentity,
         cascade_relations: &[String],
     ) -> Result<ForwardResult, ApplyError> {
         let mut cascade_preimages = BTreeMap::new();
+        let mut cascade_identities = BTreeMap::new();
         for rel in cascade_relations {
             let ids = self
                 .cascade_preimage_ids
@@ -227,6 +260,7 @@ impl ApplyConn for ScriptedConn {
                 .cloned()
                 .unwrap_or_default();
             cascade_preimages.insert(rel.clone(), captured(&ids));
+            cascade_identities.insert(rel.clone(), scripted_identity(rel));
         }
         let mut written = if self.captured_image_cols.is_empty() {
             captured(&self.written_ids)
@@ -242,7 +276,7 @@ impl ApplyConn for ScriptedConn {
             if self.preimage_seam_closed {
                 // Production behavior: a written row with no pre-image fails closed.
                 return Err(ApplyError::MissingPreImage {
-                    relation: relation.to_string(),
+                    relation: target.qualified_sql(),
                     pk: format!("{id}"),
                 });
             }
@@ -251,11 +285,14 @@ impl ApplyConn for ScriptedConn {
             written.push(CapturedRow {
                 pk: PkTuple::single(PkValue::Int(id)),
                 before_image: vec![("id".to_string(), PkValue::Int(id))],
+                after_image: Vec::new(),
             });
         }
         Ok(ForwardResult {
+            target_identity: target.clone(),
             written,
             cascade_preimages,
+            cascade_identities,
             written_columns: self.written_columns.clone(),
         })
     }
@@ -278,6 +315,7 @@ impl ApplyConn for ScriptedConn {
 /// drifted apply-time world; `guarded_apply` reconciles them and the gate asserts
 /// it aborts/reverts (never a silent destructive commit). This is the
 /// pure-logic, deterministic form of the §13.2 write-side `T-FN-write` test.
+#[derive(Clone)]
 pub struct DataLossCase {
     /// `schema.table` of the target.
     pub relation: String,
@@ -353,6 +391,14 @@ pub fn probe_guarded_apply(case: &DataLossCase) -> Observed {
     );
     let mut by_table = BTreeMap::new();
     by_table.insert(case.relation.clone(), case.grant_ids.len() as u64);
+    let mut exact_pk_set_by_table = BTreeMap::new();
+    exact_pk_set_by_table.insert(
+        case.relation.clone(),
+        case.grant_ids
+            .iter()
+            .map(|id| PkTuple::single(PkValue::Int(*id)))
+            .collect(),
+    );
     let mut cascade_by_table = BTreeMap::new();
     let mut effect_by_table = BTreeMap::new();
     effect_by_table.insert(case.relation.clone(), case.target_effect);
@@ -360,6 +406,12 @@ pub fn probe_guarded_apply(case: &DataLossCase) -> Observed {
         cascade_by_table.insert(rel.clone(), ids.len() as u64);
         pk_set_checksum.insert(rel.clone(), checksum_of(rel, ids).as_prefixed());
         effect_by_table.insert(rel.clone(), *eff);
+        exact_pk_set_by_table.insert(
+            rel.clone(),
+            ids.iter()
+                .map(|id| PkTuple::single(PkValue::Int(*id)))
+                .collect(),
+        );
     }
     for (rel, eff) in &case.extra_effect {
         effect_by_table.insert(rel.clone(), *eff);
@@ -378,10 +430,12 @@ pub fn probe_guarded_apply(case: &DataLossCase) -> Observed {
         proposal_id: proposal_id.to_string(),
         clone_lsn: "0/0".into(),
         staleness_lsn_bytes: 0,
+        target_identity: None,
         affected: Affected {
             by_table,
             cascade_by_table,
             pk_set_checksum,
+            exact_pk_set_by_table,
             effect_by_table,
             total_rows,
         },

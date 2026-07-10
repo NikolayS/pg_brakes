@@ -1,6 +1,6 @@
 [package]
 name = "pgb-audit"
-description = "pg_brakes tamper-evident audit: append-only hash-chained records with external anchoring."
+description = "pg_brakes tamper-evident audit: append-only hash-chained records with a local Development Anchor Adapter."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,7 +17,7 @@ name = "pgb_audit"
 # in-memory sink can be built/tested without a DB client when desired. The
 # env-gated integration test (`PG_BRAKES_IT=1`) needs this feature.
 default = ["pg"]
-pg = ["dep:postgres"]
+pg = ["dep:postgres", "dep:pgb-pg-client"]
 
 [dependencies]
 # Deterministic time at the seam (no wall-clock in tests). Merged S0 core.
@@ -31,8 +31,8 @@ serde_json = "1"
 sha2 = "0.10"
 # HMAC-SHA256 for the dev KMS signer over the chain head (RustCrypto, MIT/Apache;
 # already in the workspace tree transitively — keeps cargo-deny green). The
-# production target is an asymmetric KMS signature; the `Kms` trait abstracts
-# that seam, so swapping in a real KMS does not touch the anchor logic.
+# future production target is an asymmetric KMS signature; no such Adapter is
+# shipped. The `Kms` trait preserves that future integration seam.
 hmac = "0.12"
 hex = "0.4"
 thiserror = "2"
@@ -40,6 +40,7 @@ thiserror = "2"
 # fidelity-spike convention; the sink is small + linear so sync keeps it
 # readable and adds no tokio runtime to this crate.
 postgres = { version = "0.19", optional = true }
+pgb-pg-client = { path = "../pg-client", optional = true }
 
 [dev-dependencies]
 # (tests use the lib API + core::MockClock; DB tests are env-gated.)

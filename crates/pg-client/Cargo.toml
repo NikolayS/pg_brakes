@@ -1,0 +1,20 @@
+[package]
+name = "pgb-pg-client"
+description = "Shared certificate-validated synchronous PostgreSQL connection seam for pg_brakes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+native-tls = "0.2"
+postgres = "0.19"
+postgres-native-tls = "0.5"
+thiserror = "2"
+
+[dev-dependencies]
+pgb-test-support = { path = "../test-support" }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }

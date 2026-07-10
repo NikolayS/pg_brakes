@@ -1,49 +1,41 @@
 //! pg_brakes **warden** — the out-of-band watchdog (SPEC §3 layer 2, §4, §10.9).
 //!
-//! The warden runs *out of band* from the inline proxy: it is the no-app-SPOF
-//! backstop that catches what the proxy can't see — slow-drip through the DB,
-//! replication-slot exfil / WAL-DoS, and runaway agent sessions. It:
+//! The warden runs out of band from the inline proxy and observes PostgreSQL
+//! activity, retained replication-slot WAL, and tagged agent sessions. It:
 //!
-//! 1. **polls** `pg_stat_activity` / `pg_stat_statements` / replication lag /
-//!    `pg_replication_slots` on a cadence read from the injected
+//! 1. **polls** `pg_stat_activity` / `pg_replication_slots` on a cadence read from the injected
 //!    [`Clock`](pgb_core::Clock) (**mockable** — no wall-clock in tests);
-//! 2. **kills only agent-tagged / agent-role sessions** (`pg_cancel_backend` /
-//!    `pg_terminate_backend`) — *never* shared-role backends, so it can't cause
-//!    a false-positive outage; the agent **cannot strip its warden tag** because
-//!    the un-strippable anchor is the DB **role identity**, not a mutable
-//!    `application_name`;
-//! 3. owns the **authenticated circuit breaker** (warden→proxy, modelled on the
-//!    mTLS channel of SPEC §10.9): its state is **not forgeable** by the agent /
-//!    operator principal, it trips on a `policy.yaml` threshold (lag / slot-WAL /
-//!    runaway volume), and it has a clock-driven recovery path.
+//! 2. calls `pg_terminate_backend` only for sessions selected by the configured
+//!    dedicated agent-role/application predicate. Correct role isolation and
+//!    target selection are deployment prerequisites; and
+//! 3. evaluates an **in-process circuit-breaker state model** that trips on
+//!    configured thresholds and has a clock-driven recovery path. No external
+//!    authenticated breaker channel is implemented, and no running proxy consumes
+//!    this state, so live traffic shedding is deferred.
 //!
 //! ## Module map
 //! - [`model`] — DB-free observation types ([`Backend`], [`ReplicationSlot`],
 //!   [`Observation`]) + the targeting predicate / tag-strip invariant.
 //! - [`thresholds`] — the `warden:` section of `policy.yaml`
 //!   ([`WardenThresholds`]): kill criteria, slot/WAL ceilings, breaker trips.
-//! - [`breaker`] — the authenticated, non-forgeable [`CircuitBreaker`].
+//! - [`breaker`] — the local [`CircuitBreaker`] state-transition model.
 //! - [`poller`] — the pure [`assess`](poller::assess) decision + the
 //!   clock-driven [`WardenLoop`] over the [`ActivitySource`](poller::ActivitySource)
 //!   / [`Killer`](poller::Killer) seams.
 //!
 //! As of S5 (#65) the binary **runs**: [`run::run_loop`] drives this loop over a
 //! live [`PgActivitySource`](run::PgActivitySource) / [`PgKiller`](run::PgKiller)
-//! on a [`SystemClock`](pgb_core::SystemClock) cadence and **audits** every
-//! action (`WARDEN_TERMINATE` / `BREAKER_TRIP` / `SLOT_ALARM`) to the `_meta`
+//! on a [`SystemClock`](pgb_core::SystemClock) cadence and audits its emitted
+//! actions (`WARDEN_TERMINATE` / `BREAKER_TRIP` / `SLOT_ALARM`) to the `_meta`
 //! chain (see [`run`] and `docs/spec/SPEC.amendments.md` §S5).
 //!
-//! ## Recovery runbook (SPEC §10.9, breaker recovery)
-//! When the breaker is **Open**, the proxy is *intended* to shed agent traffic.
-//! The warden now *trips and audits* the breaker (S5, #65), but the **proxy-side
-//! wiring that consumes this state to actually shed traffic is still deferred**
-//! (#52 authorized the deferral; no running proxy reads it yet — see
-//! `docs/spec/SPEC.amendments.md` §S5). After `breaker_cooldown_millis` the
-//! warden moves it to **HalfOpen** and probes recovery; a healthy probe
-//! **Closes** it, a failed one re-**Opens** it with a fresh cooldown. Only the
-//! warden principal (holding the unforgeable
-//! [`WardenCredential`](breaker::WardenCredential)) can drive these transitions —
-//! an operator cannot manually force the authenticated state.
+//! ## Breaker limitation
+//! After `breaker_cooldown_millis`, the local model moves an open breaker to
+//! `HalfOpen`; a modeled healthy probe closes it and a failed probe reopens it.
+//! This state is useful for deterministic decisions and audit evidence only.
+//! The proxy does not read it, and [`WardenCredential`](breaker::WardenCredential)
+//! is a publicly mintable in-process marker—not an authenticated OS/network
+//! principal. Operators must provide traffic shedding separately if required.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -60,12 +52,14 @@ pub use breaker::{
 pub use model::{
     AGENT_ROLE, Backend, Observation, PROXY_APP_NAME, ReplicationSlot, tag_is_strippable_for,
 };
-pub use poller::{ActivitySource, Assessment, Killer, TickOutcome, WardenLoop, assess};
+pub use poller::{
+    ActivitySource, Assessment, Killer, TickFailure, TickOutcome, WardenLoop, assess,
+};
 #[cfg(feature = "pg")]
 pub use run::{PgActivitySource, PgKiller};
 pub use run::{
-    REASON_BREAKER_TRIP, REASON_SLOT_ALARM, REASON_WARDEN_TERMINATE, WARDEN_AUDIT_ROLE,
-    WardenSettings, action_count, audit_entries_for, format_tick_log, kv_dsn,
-    load_thresholds_fail_closed, run_loop, tick_and_audit,
+    REASON_BREAKER_TRIP, REASON_SLOT_ALARM, REASON_WARDEN_FAILURE, REASON_WARDEN_TERMINATE,
+    WARDEN_AUDIT_ROLE, WardenSettings, action_count, audit_entries_for, format_tick_log, kv_dsn,
+    load_thresholds_fail_closed, publish_ready_file, run_loop, run_loop_with_ready, tick_and_audit,
 };
 pub use thresholds::{ThresholdError, WardenThresholds};

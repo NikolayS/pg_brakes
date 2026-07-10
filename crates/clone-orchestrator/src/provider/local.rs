@@ -1,5 +1,5 @@
-//! The `local` clone provider — an **isolated `pg_basebackup` clone cluster**
-//! (SPEC §12, the founder-approved local-PG stand-in for DBLab; the moat).
+//! The `local` test clone provider — a `pg_basebackup` copy started under a
+//! separate local PostgreSQL postmaster.
 //! Version-agnostic across the supported PG 14-18 range — the bin dir is
 //! configured ([`LocalCloneConfig::pg_bin`]), never pinned to a single major.
 //!
@@ -7,9 +7,11 @@
 //! — holding the primary's locks for the rehearsal's duration (SPEC §12) — this
 //! provider takes a **physical base backup** of the primary into a **separate
 //! PG data directory on a dedicated port** and runs the rehearsal *there*. The
-//! rehearsal therefore has **zero write/lock impact on the primary**: that
-//! isolation is the moat the product sells ("clone rehearsal — pre-flight
-//! blast-radius preview on an isolated clone, zero prod impact", SPEC §12 table).
+//! candidate DML and its locks therefore run on that postmaster rather than the
+//! primary. Provisioning the base backup still has operational impact, and the
+//! Adapter does not neutralize copied credentials, extensions, network access,
+//! or external side effects. It is not DBLab provenance or production clone
+//! governance.
 //!
 //! # Lifecycle
 //!
@@ -104,8 +106,8 @@ pub struct LocalCloneConfig {
     pub owner: String,
 }
 
-/// The `local` clone provider (SPEC §12). Holds its config + ledger; each
-/// `provision` makes one isolated clone, each `destroy` tears one down.
+/// The local test clone provider. Holds its config + ledger; each `provision`
+/// starts one separate postmaster and each `destroy` tears it down.
 pub struct LocalCloneProvider {
     cfg: LocalCloneConfig,
     ledger: CloneLedger,
@@ -230,7 +232,7 @@ impl CloneProvider for LocalCloneProvider {
         //     Written to postgresql.auto.conf so it overrides the inherited conf.
         let auto_conf = datadir.join("postgresql.auto.conf");
         let conf = format!(
-            "\n# pg_brakes local clone — isolated rehearsal target (SPEC §12)\n\
+            "\n# pg_brakes local clone — separate-postmaster test rehearsal target\n\
              port = {port}\n\
              listen_addresses = '127.0.0.1'\n\
              unix_socket_directories = '{sock}'\n\

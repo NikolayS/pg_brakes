@@ -6,7 +6,8 @@
 //!
 //! ```text
 //! { statement_text, normalized_params, role, session/principal id,
-//!   proposal_id, dry_run_lsn, cap{max_rows,max_wal_bytes}, nonce, expiry }
+//!   proposal_id, dry_run_lsn, target_pk_set_checksum,
+//!   cap{max_rows,max_wal_bytes}, nonce, expiry }
 //! ```
 //!
 //! At apply time the apply path re-derives the binding hash from the **live**
@@ -18,32 +19,22 @@
 //! insufficient (round-3 fix): it pins the *principal* and *session* too, defeating
 //! cross-session replay.
 //!
-//! ## EPIC #91 PR-B — the exact-PK-set checksum is DROPPED; the cap is its anchor
+//! ## Exact identity plus absolute magnitude
 //!
-//! Earlier the binding carried a `blast_radius_checksum` (the exact dry-run
-//! affected-PK-set checksum), which the apply path re-derived from the **live** DB
-//! and re-verified — pinning the grant to the exact row-*identity* set. That guard
-//! is **removed** (founder decision): identity-steerability is now foreclosed by
-//! the **self-determined-predicate gate** (the grant-bound WHERE may reference only
-//! the immutable PK + literals, so the approved `statement_text` itself pins the
-//! row set — `pgb_clone_orchestrator::predicate`), and absolute **magnitude** is
-//! pinned by the **`cap`** ([`pgb_core::WriteCap`]) the human approves — enforced
-//! inside the apply txn from the `pg_stat_xact_*` row deltas + a WAL-bytes measure
-//! (`CapExceeded` abort). The cap is a bound field, so a swapped cap fails closed.
-//! The [`BINDING_DOMAIN`] is bumped to **v2** so any old **v1** token (which signed
-//! over `blast_radius_checksum`, not `cap`) fails the signature/binding check under
-//! v2 verification — old grants cannot authorize a write on the new floor.
+//! The tiny write envelope admits only literal equality/`IN` predicates on an
+//! immutable int4 primary key. The statement fixes the possible key set;
+//! the operator-provisioned rehearsal target records the actual typed set and its checksum. v3 signs
+//! that checksum alongside the approved [`WriteCap`], which is enforced inside
+//! the apply transaction. A swapped key set or raised cap fails closed.
 //!
-//! **Status (S5 — consumed at a real apply path).** This token is re-verified at a
-//! **production apply path**: `pgb_clone_orchestrator::guarded_apply_with_grant`
+//! **Status.** This token is re-verified in the served Experimental Write path:
+//! `pgb_clone_orchestrator::guarded_apply_with_grant`
 //! (`crates/clone-orchestrator/src/apply_grant.rs`) re-derives the live binding from
-//! the live request **plus the approved `cap`** and calls
+//! the live request plus the rehearsal checksum and approved `cap`, then calls
 //! [`GrantToken::verify_for_apply`] **before** any apply txn opens — no valid grant
 //! ⇒ fail-closed abort, no mutation. The cap is then enforced **inside** the apply
-//! txn against the live magnitude. (The CLI's in-process approval demo,
-//! `pgb_cli::flow`, still mints + verifies too.) **Remaining gap:** the live agent →
-//! MCP → proxy wiring that *invokes* that caller over a served transport is **not**
-//! built yet (S5 assembly, #63). See `docs/spec/SPEC.amendments.md`.
+//! txn against the live magnitude. The native MCP/applyd workflow invokes this
+//! caller over the served transport; Production Read posture omits that workflow.
 //!
 //! Cryptography: Ed25519 via `ed25519-dalek` v2 (BSD-3-Clause). The signed
 //! message is the 32-byte SHA-256 binding hash; verification uses
@@ -55,7 +46,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use pgb_core::{Clock, WriteCap};
+use pgb_core::{Clock, RowIdentity, WriteCap};
 
 /// The exact set of fields the grant's signature binds to (SPEC §14.3).
 ///
@@ -79,9 +70,16 @@ pub struct GrantBinding {
     pub proposal_id: String,
     /// The LSN of the clone the dry-run ran against.
     pub dry_run_lsn: String,
+    /// Checksum of the exact target PK set observed on the configured rehearsal target.
+    /// The human-facing approval discloses the corresponding typed keys; this
+    /// digest binds that reviewed set into the signed grant.
+    pub target_pk_set_checksum: String,
+    /// Catalog identity/fingerprint of the rehearsed target object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_catalog_identity: Option<RowIdentity>,
     /// The **absolute apply-time cap** (EPIC #91 PR-B) the human approved — the
-    /// magnitude anchor that replaced the dropped exact-PK-set checksum. Bound into
-    /// the signature, so a swapped or raised cap fails the binding-hash check closed.
+    /// absolute magnitude anchor. Bound into the signature, so a swapped or
+    /// raised cap fails the binding-hash check closed.
     pub cap: WriteCap,
     /// A single-use nonce (uniqueness enforced by the verifier's nonce store).
     pub nonce: String,
@@ -93,11 +91,26 @@ pub struct GrantBinding {
 /// A domain separator mixed into the hash so a grant binding can never collide
 /// with some other SHA-256 pre-image used elsewhere in the system.
 ///
-/// **v2** (EPIC #91 PR-B): the binding now signs over the approved [`WriteCap`]
-/// `cap` instead of the dropped `blast_radius_checksum`. Bumping the domain means a
-/// v1 token (signed under `…v1` over the old field set) can never verify under v2 —
-/// old grants fail closed on the new floor, even if their other fields are re-used.
-pub const BINDING_DOMAIN: &[u8] = b"pg_brakes.grant.binding.v2";
+/// **v4** adds the catalog-bound target identity/fingerprint.
+/// Bumping the domain makes every v1/v2 token fail closed.
+pub const BINDING_DOMAIN: &[u8] = b"pg_brakes.grant.binding.v4";
+
+/// Canonical, domain-separated message an operator signs to authorize one
+/// durable recovery attempt.
+pub fn revert_approval_message(
+    recovery_id: &str,
+    approver_id: &str,
+    nonce: &str,
+    expiry_unix_millis: u64,
+) -> Vec<u8> {
+    let mut out = b"pg_brakes/revert-approval/v1\0".to_vec();
+    for field in [recovery_id, approver_id, nonce] {
+        out.extend_from_slice(&(field.len() as u64).to_be_bytes());
+        out.extend_from_slice(field.as_bytes());
+    }
+    out.extend_from_slice(&expiry_unix_millis.to_be_bytes());
+    out
+}
 
 impl GrantBinding {
     /// Compute the canonical, stable, collision-resistant binding hash.
@@ -121,6 +134,20 @@ impl GrantBinding {
         absorb_str(&mut h, &self.session_id);
         absorb_str(&mut h, &self.proposal_id);
         absorb_str(&mut h, &self.dry_run_lsn);
+        absorb_str(&mut h, &self.target_pk_set_checksum);
+        match &self.target_catalog_identity {
+            Some(identity) => {
+                h.update([1]);
+                absorb_str(&mut h, identity.schema());
+                absorb_str(&mut h, identity.table());
+                absorb_str(&mut h, identity.key_column());
+                h.update(identity.relation_oid().unwrap_or_default().to_be_bytes());
+                h.update(identity.key_attnum().unwrap_or_default().to_be_bytes());
+                h.update(identity.key_type_oid().unwrap_or_default().to_be_bytes());
+                absorb_str(&mut h, identity.catalog_fingerprint().unwrap_or_default());
+            }
+            None => h.update([0]),
+        }
         // The approved cap (EPIC #91 PR-B) — both ceilings, fixed-width big-endian,
         // in this fixed order. A swapped/raised `max_rows` or `max_wal_bytes` changes
         // the hash, so the cap is as tamper-evident as every other bound field.
@@ -186,11 +213,8 @@ impl GrantToken {
             .map_err(|_| GrantError::BadSignature)
     }
 
-    /// **Re-verify-at-apply** (SPEC §14.3) — the single entry point the
-    /// production apply path is *intended* to call at apply time. In S4 the only
-    /// caller is the CLI's in-process approval demo (`pgb_cli::flow`); no proxy /
-    /// `guarded_apply` call site exists yet (deferred to S5 — #66; see the
-    /// module-level note and `docs/spec/SPEC.amendments.md` §S4).
+    /// **Re-verify-at-apply** — the entry point used by the served Experimental
+    /// Write path before its apply transaction opens.
     ///
     /// `live` is the binding re-derived from the *current* request (live
     /// statement text, live prepared params, live session id, the approved cap,
@@ -279,8 +303,8 @@ pub enum GrantError {
     #[error("signature does not verify")]
     BadSignature,
     /// The live request's binding did not match the signed binding (SQL swap,
-    /// param swap, cross-session replay, cap swap, or a stale **v1** token under v2
-    /// verification).
+    /// param swap, cross-session replay, exact-PK checksum/cap swap, or a stale
+    /// pre-v3 token).
     #[error("grant binding mismatch: the live request differs from what was approved")]
     BindingMismatch,
     /// The nonce was already consumed (single-use violated — replay).
@@ -319,6 +343,8 @@ mod tests {
             session_id: "sess-abc".to_string(),
             proposal_id: "p-001".to_string(),
             dry_run_lsn: "3A/7F00C8".to_string(),
+            target_pk_set_checksum: "sha256:exact-set".to_string(),
+            target_catalog_identity: None,
             cap: WriteCap::new(8, 4096),
             nonce: "nonce-001".to_string(),
             expiry_unix_millis: 10_000,
@@ -478,22 +504,16 @@ mod tests {
         assert!(nonces.consume("nonce-001"));
     }
 
-    /// T-grant-v1-token-fails-closed (EPIC #91 PR-B) — a token signed under the OLD
-    /// **v1** domain over the OLD field set (which carried `blast_radius_checksum`,
-    /// not `cap`) must FAIL CLOSED under v2 verification. We reconstruct the exact v1
-    /// pre-image (`…binding.v1` + the old field order incl. the checksum) and sign
-    /// it; verifying it as a v2 token rejects, because the v2 `binding_hash` the
-    /// signature is checked against differs from the v1 message that was signed.
+    /// A v2 token signed before exact PK-set binding must fail closed under v3.
     #[test]
-    fn t_grant_v1_token_fails_closed_under_v2() {
+    fn t_grant_v2_token_fails_closed_under_v3() {
         let (sk, vk) = test_keypair();
         let binding = sample_binding();
 
-        // Reconstruct the v1 binding hash: old domain, old field order, the dropped
-        // `blast_radius_checksum` in the cap's former position.
-        let v1_hash: [u8; 32] = {
+        // Reconstruct v2: it carried the cap but no target PK-set checksum.
+        let v2_hash: [u8; 32] = {
             let mut h = Sha256::new();
-            h.update(b"pg_brakes.grant.binding.v1");
+            h.update(b"pg_brakes.grant.binding.v2");
             absorb_str(&mut h, &binding.statement_text);
             h.update((binding.normalized_params.len() as u64).to_be_bytes());
             for p in &binding.normalized_params {
@@ -503,24 +523,23 @@ mod tests {
             absorb_str(&mut h, &binding.session_id);
             absorb_str(&mut h, &binding.proposal_id);
             absorb_str(&mut h, &binding.dry_run_lsn);
-            absorb_str(&mut h, "sha256:abc123"); // the dropped checksum field
+            h.update(binding.cap.max_rows.to_be_bytes());
+            h.update(binding.cap.max_wal_bytes.to_be_bytes());
             absorb_str(&mut h, &binding.nonce);
             h.update(binding.expiry_unix_millis.to_be_bytes());
             h.finalize().into()
         };
-        // The v1 token: a real Ed25519 signature over the v1 message, but presented
-        // as a v2 GrantToken (the binding now carries `cap`).
-        let v1_sig: Signature = sk.sign(&v1_hash);
+        let v2_sig: Signature = sk.sign(&v2_hash);
         let token = GrantToken {
             binding: binding.clone(),
-            signature_hex: hex::encode(v1_sig.to_bytes()),
+            signature_hex: hex::encode(v2_sig.to_bytes()),
         };
 
-        // Under v2, the signature is checked against the v2 binding_hash → mismatch.
+        // Under v3, the signature is checked against the v3 binding hash.
         assert_eq!(
             token.verify_signature(&vk).unwrap_err(),
             GrantError::BadSignature,
-            "a v1-signed token must fail closed under v2 binding verification"
+            "a v2-signed token must fail closed under v3 binding verification"
         );
         // And the full apply-time verify likewise rejects (no mutation, fail-closed).
         let mut nonces = InMemoryNonceStore::new();
@@ -550,6 +569,9 @@ mod tests {
             ("session_id", |b| b.session_id.push('!')),
             ("proposal_id", |b| b.proposal_id.push('!')),
             ("dry_run_lsn", |b| b.dry_run_lsn.push('!')),
+            ("target_pk_set_checksum", |b| {
+                b.target_pk_set_checksum.push('!')
+            }),
             ("cap.max_rows", |b| b.cap.max_rows += 1),
             ("cap.max_wal_bytes", |b| b.cap.max_wal_bytes += 1),
             ("nonce", |b| b.nonce.push('!')),

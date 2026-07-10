@@ -35,6 +35,12 @@ const ITERATIONS: u32 = 4096;
 const SALT_LEN: usize = 16;
 /// Server nonce length (random bytes, base64-encoded into the nonce string).
 const SERVER_NONCE_LEN: usize = 18;
+/// Client nonce length for proxy→backend SCRAM authentication.
+const CLIENT_NONCE_LEN: usize = 18;
+/// Defensive upper bound on a backend-controlled PBKDF2 iteration count. A
+/// malicious/misconfigured backend must not turn authentication into an
+/// unbounded CPU sink.
+const MAX_BACKEND_ITERATIONS: u32 = 1_000_000;
 
 /// Errors raised while authenticating an agent over SCRAM.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -55,6 +61,12 @@ pub enum ScramError {
     /// A base64 field did not decode.
     #[error("SCRAM base64 decode error")]
     Base64,
+    /// The backend supplied a nonsensical or excessive PBKDF2 iteration count.
+    #[error("SCRAM iteration count is invalid")]
+    InvalidIterations,
+    /// The backend's final server signature did not authenticate the server.
+    #[error("SCRAM authentication failed (bad server signature)")]
+    BadServerSignature,
 }
 
 fn b64() -> base64::engine::GeneralPurpose {
@@ -94,6 +106,111 @@ impl ScramVerifier {
             server_key,
         }
     }
+}
+
+/// SCRAM-SHA-256 client state for the proxy→Postgres hop.
+///
+/// The agent-facing hop uses [`ScramServer`]; this is the symmetric client
+/// Adapter used when the backend requires SCRAM. It authenticates the backend's
+/// final signature as well as proving knowledge of the password, so a successful
+/// handshake is mutual rather than "send a proof and hope".
+pub struct ScramClient {
+    password: String,
+    client_first_bare: String,
+    client_first: String,
+    client_nonce: String,
+    expected_server_signature: Option<[u8; 32]>,
+}
+
+impl ScramClient {
+    /// Begin a backend SCRAM exchange with a fresh CSPRNG nonce.
+    pub fn new(username: &str, password: &str) -> Self {
+        let mut nonce = [0u8; CLIENT_NONCE_LEN];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        Self::with_nonce(username, password, &b64().encode(nonce))
+    }
+
+    /// Deterministic constructor used by protocol tests.
+    pub fn with_nonce(username: &str, password: &str, nonce: &str) -> Self {
+        let client_first_bare = format!("n={},r={nonce}", sasl_name(username));
+        let client_first = format!("n,,{client_first_bare}");
+        ScramClient {
+            password: password.to_string(),
+            client_first_bare,
+            client_first,
+            client_nonce: nonce.to_string(),
+            expected_server_signature: None,
+        }
+    }
+
+    /// The `client-first-message` carried by `SASLInitialResponse`.
+    pub fn client_first(&self) -> &str {
+        &self.client_first
+    }
+
+    /// Validate the backend challenge and produce the proof-bearing
+    /// `client-final-message`.
+    pub fn handle_server_first(&mut self, server_first: &str) -> Result<String, ScramError> {
+        let full_nonce = field(server_first, 'r').ok_or(ScramError::Malformed("missing nonce"))?;
+        if !full_nonce.starts_with(&self.client_nonce) || full_nonce == self.client_nonce {
+            return Err(ScramError::NonceMismatch);
+        }
+        let salt = b64()
+            .decode(field(server_first, 's').ok_or(ScramError::Malformed("missing salt"))?)
+            .map_err(|_| ScramError::Base64)?;
+        let iterations: u32 = field(server_first, 'i')
+            .ok_or(ScramError::Malformed("missing iteration count"))?
+            .parse()
+            .map_err(|_| ScramError::InvalidIterations)?;
+        if iterations == 0 || iterations > MAX_BACKEND_ITERATIONS {
+            return Err(ScramError::InvalidIterations);
+        }
+
+        let salted = hi(self.password.as_bytes(), &salt, iterations);
+        let client_key = hmac(&salted, b"Client Key");
+        let stored_key: [u8; 32] = Sha256::digest(client_key).into();
+        let server_key = hmac(&salted, b"Server Key");
+        let channel_binding = b64().encode(b"n,,");
+        let final_without_proof = format!("c={channel_binding},r={full_nonce}");
+        let auth_message = format!(
+            "{},{server_first},{final_without_proof}",
+            self.client_first_bare
+        );
+        let client_signature = hmac(&stored_key, auth_message.as_bytes());
+        let mut proof = [0u8; 32];
+        for (out, (key, sig)) in proof
+            .iter_mut()
+            .zip(client_key.iter().zip(client_signature.iter()))
+        {
+            *out = key ^ sig;
+        }
+        self.expected_server_signature = Some(hmac(&server_key, auth_message.as_bytes()));
+        Ok(format!("{final_without_proof},p={}", b64().encode(proof)))
+    }
+
+    /// Authenticate the backend's `server-final-message`.
+    pub fn verify_server_final(&self, server_final: &str) -> Result<(), ScramError> {
+        let expected = self
+            .expected_server_signature
+            .ok_or(ScramError::Malformed("server-final before server-first"))?;
+        let actual = b64()
+            .decode(
+                field(server_final, 'v')
+                    .ok_or(ScramError::Malformed("missing server signature"))?,
+            )
+            .map_err(|_| ScramError::Base64)?;
+        if actual.len() != expected.len()
+            || !bool::from(actual.as_slice().ct_eq(expected.as_slice()))
+        {
+            return Err(ScramError::BadServerSignature);
+        }
+        Ok(())
+    }
+}
+
+/// RFC 5802 `saslname` escaping for the authentication identity.
+fn sasl_name(username: &str) -> String {
+    username.replace('=', "=3D").replace(',', "=2C")
 }
 
 /// The server-side handshake state machine. Drives the two SCRAM round-trips:
@@ -328,6 +445,41 @@ mod tests {
             client_proof(password, client_nonce, &sf.message, client_first_bare);
         let server_final = server.handle_client_final(&client_final).unwrap();
         assert!(server_final.message.starts_with("v="));
+    }
+
+    #[test]
+    fn backend_client_and_server_mutually_authenticate() {
+        let password = "backend-secret";
+        let verifier = ScramVerifier::from_password_with_salt(password, vec![9u8; 16], ITERATIONS);
+        let mut server = ScramServer::with_server_nonce(verifier, "SERVER".to_string());
+        let mut client = ScramClient::with_nonce("pgb_agent", password, "CLIENT");
+
+        let server_first = server.handle_client_first(client.client_first()).unwrap();
+        let client_final = client.handle_server_first(&server_first.message).unwrap();
+        let server_final = server.handle_client_final(&client_final).unwrap();
+        client.verify_server_final(&server_final.message).unwrap();
+    }
+
+    #[test]
+    fn backend_client_rejects_forged_server_signature() {
+        let password = "backend-secret";
+        let verifier = ScramVerifier::from_password_with_salt(password, vec![9u8; 16], ITERATIONS);
+        let mut server = ScramServer::with_server_nonce(verifier, "SERVER".to_string());
+        let mut client = ScramClient::with_nonce("pgb_agent", password, "CLIENT");
+        let server_first = server.handle_client_first(client.client_first()).unwrap();
+        client.handle_server_first(&server_first.message).unwrap();
+
+        let forged = format!("v={}", b64().encode([0u8; 32]));
+        assert_eq!(
+            client.verify_server_final(&forged),
+            Err(ScramError::BadServerSignature)
+        );
+    }
+
+    #[test]
+    fn backend_client_escapes_sasl_username() {
+        let client = ScramClient::with_nonce("a,b=c", "pw", "nonce");
+        assert!(client.client_first().contains("n=a=2Cb=3Dc"));
     }
 
     #[test]

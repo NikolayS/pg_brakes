@@ -29,6 +29,8 @@
 //! it is explicitly certified** (fail-closed). A property test sweeps the op
 //! space and asserts everything outside the set is refused.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::pk_checksum::PkTuple;
@@ -76,23 +78,163 @@ impl InverseKind {
 /// stringly — the same anti-collision reasoning as the PK checksum.
 pub type ImageValue = crate::pk_checksum::PkValue;
 
+/// Exact PostgreSQL row identity discovered from the catalog.
+///
+/// The certified write envelope currently admits exactly one primary-key column.
+/// Keeping the exact schema, table, and key-column spellings together prevents
+/// apply/revert implementations from rediscovering identity or assuming a column
+/// named `id`. SQL renderers must use [`qualified_sql`](Self::qualified_sql) and
+/// [`key_sql`](Self::key_sql), which quote every catalog identifier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowIdentity {
+    schema: String,
+    table: String,
+    key_column: String,
+    /// Stable physical/catalog identity captured at certification. `None` is
+    /// retained only for legacy DB-free fixtures; served writes require all of
+    /// these fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relation_oid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_attnum: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_type_oid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catalog_fingerprint: Option<String>,
+}
+
+impl RowIdentity {
+    /// Build a single-column row identity from exact `pg_catalog` names.
+    pub fn new(
+        schema: impl Into<String>,
+        table: impl Into<String>,
+        key_column: impl Into<String>,
+    ) -> Self {
+        RowIdentity {
+            schema: schema.into(),
+            table: table.into(),
+            key_column: key_column.into(),
+            relation_oid: None,
+            key_attnum: None,
+            key_type_oid: None,
+            catalog_fingerprint: None,
+        }
+    }
+
+    /// Attach the exact relation OID, key attnum/type OID, and deterministic
+    /// catalog fingerprint observed on the rehearsed/locked database.
+    pub fn with_catalog_identity(
+        mut self,
+        relation_oid: u32,
+        key_attnum: i16,
+        key_type_oid: u32,
+        catalog_fingerprint: impl Into<String>,
+    ) -> Self {
+        self.relation_oid = Some(relation_oid);
+        self.key_attnum = Some(key_attnum);
+        self.key_type_oid = Some(key_type_oid);
+        self.catalog_fingerprint = Some(catalog_fingerprint.into());
+        self
+    }
+
+    /// Whether every served-write catalog identity component is present.
+    pub fn is_catalog_bound(&self) -> bool {
+        self.relation_oid.is_some()
+            && self.key_attnum.is_some()
+            && self.key_type_oid.is_some()
+            && self
+                .catalog_fingerprint
+                .as_deref()
+                .is_some_and(|value| !value.is_empty())
+    }
+
+    /// Relation OID captured at certification.
+    pub fn relation_oid(&self) -> Option<u32> {
+        self.relation_oid
+    }
+
+    /// Primary-key attribute number captured at certification.
+    pub fn key_attnum(&self) -> Option<i16> {
+        self.key_attnum
+    }
+
+    /// Primary-key PostgreSQL type OID captured at certification.
+    pub fn key_type_oid(&self) -> Option<u32> {
+        self.key_type_oid
+    }
+
+    /// Deterministic schema/dependency fingerprint captured at certification.
+    pub fn catalog_fingerprint(&self) -> Option<&str> {
+        self.catalog_fingerprint.as_deref()
+    }
+
+    /// Exact catalog schema name.
+    pub fn schema(&self) -> &str {
+        &self.schema
+    }
+
+    /// Exact catalog relation name.
+    pub fn table(&self) -> &str {
+        &self.table
+    }
+
+    /// Exact catalog primary-key column name.
+    pub fn key_column(&self) -> &str {
+        &self.key_column
+    }
+
+    /// Canonical, fully quoted SQL relation identity.
+    pub fn qualified_sql(&self) -> String {
+        format!(
+            "{}.{}",
+            quote_identifier(&self.schema),
+            quote_identifier(&self.table)
+        )
+    }
+
+    /// Canonical, quoted SQL primary-key identifier.
+    pub fn key_sql(&self) -> String {
+        quote_identifier(&self.key_column)
+    }
+}
+
+/// Quote an exact PostgreSQL catalog identifier, including embedded quotes.
+fn quote_identifier(identifier: &str) -> String {
+    format!("\"{}\"", identifier.replace('"', "\"\""))
+}
+
 /// The captured pre-image of one affected row: its PK plus the full set of
 /// `(column, before_value)` pairs (SPEC §10.3 `{pk, before_image}`).
 ///
 /// Column order is preserved (a `Vec`, not a map) so the generated
 /// `VALUES`/`INSERT` column list is stable and matches the dry-run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InverseRow {
     /// The row's primary-key tuple (how the inverse targets it).
     pub pk: PkTuple,
     /// The full pre-image: ordered `(column_name, before_value)` pairs.
     pub before_image: Vec<(String, ImageValue)>,
+    /// Full row image immediately after the certified UPDATE. Revert uses this
+    /// as a compare-and-swap guard so it cannot overwrite later legitimate
+    /// changes. Empty only for DELETE inverses and legacy fixtures.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after_image: Vec<(String, ImageValue)>,
 }
 
 impl InverseRow {
     /// Capture one row's pre-image.
     pub fn new(pk: PkTuple, before_image: Vec<(String, ImageValue)>) -> Self {
-        InverseRow { pk, before_image }
+        InverseRow {
+            pk,
+            before_image,
+            after_image: Vec::new(),
+        }
+    }
+
+    /// Attach the full post-UPDATE image used by guarded recovery.
+    pub fn with_after_image(mut self, after_image: Vec<(String, ImageValue)>) -> Self {
+        self.after_image = after_image;
+        self
     }
 }
 
@@ -130,7 +272,7 @@ impl NotRestored {
 /// which target relations must be touched so re-inserts and updates don't
 /// violate foreign keys (parents before children for inserts). It also carries
 /// the documented [`NotRestored`] caveats that apply to this write.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InversePlan {
     /// `schema.table` this inverse targets.
     pub relation: String,
@@ -143,6 +285,9 @@ pub struct InversePlan {
     /// `[relation]`; the field is explicit so multi-relation inverses are
     /// ordered deterministically.
     pub fk_order: Vec<String>,
+    /// Catalog-derived row identity for every relation named by `fk_order`.
+    /// Revert refuses before opening a transaction if any relation is absent.
+    pub row_identities: BTreeMap<String, RowIdentity>,
     /// Effects this revert will *not* undo (always non-empty in practice; see
     /// [`NotRestored::ALL`]).
     pub not_restored: Vec<NotRestored>,
@@ -154,6 +299,7 @@ pub struct InversePlanBuilder {
     kind: InverseKind,
     rows: Vec<InverseRow>,
     fk_order: Vec<String>,
+    row_identities: BTreeMap<String, RowIdentity>,
 }
 
 impl InversePlanBuilder {
@@ -165,6 +311,7 @@ impl InversePlanBuilder {
             relation,
             kind,
             rows: Vec::new(),
+            row_identities: BTreeMap::new(),
         }
     }
 
@@ -180,6 +327,12 @@ impl InversePlanBuilder {
         self
     }
 
+    /// Attach catalog-derived row identity for a relation in the inverse.
+    pub fn row_identity(mut self, relation: impl Into<String>, identity: RowIdentity) -> Self {
+        self.row_identities.insert(relation.into(), identity);
+        self
+    }
+
     /// Finish, attaching the full documented [`NotRestored`] caveat set.
     pub fn build(self) -> InversePlan {
         InversePlan {
@@ -187,6 +340,7 @@ impl InversePlanBuilder {
             kind: self.kind,
             rows: self.rows,
             fk_order: self.fk_order,
+            row_identities: self.row_identities,
             not_restored: NotRestored::ALL.to_vec(),
         }
     }
@@ -366,12 +520,20 @@ mod tests {
             ],
         );
         let plan = InversePlanBuilder::new("public.orders", InverseKind::for_update())
+            .row_identity(
+                "public.orders",
+                RowIdentity::new("public", "orders", "order_id"),
+            )
             .push_row(row.clone())
             .fk_order(vec!["public.orders".into(), "public.order_items".into()])
             .build();
 
         assert_eq!(plan.kind, InverseKind::PreimageUpsert);
         assert_eq!(plan.rows, vec![row]);
+        assert_eq!(
+            plan.row_identities["public.orders"].key_column(),
+            "order_id"
+        );
         assert_eq!(
             plan.fk_order,
             vec![
@@ -391,6 +553,24 @@ mod tests {
         assert!(plan.not_restored.contains(&NotRestored::NotifyDelivered));
         assert_eq!(plan.not_restored.len(), 3);
         assert_eq!(plan.not_restored, NotRestored::ALL.to_vec());
+    }
+
+    #[test]
+    fn recovery_material_round_trips_exact_quoted_identity() {
+        let identity = RowIdentity::new("Odd\"Schema", "MixedTable", "User\"ID");
+        assert_eq!(identity.qualified_sql(), "\"Odd\"\"Schema\".\"MixedTable\"");
+        assert_eq!(identity.key_sql(), "\"User\"\"ID\"");
+
+        let plan = InversePlanBuilder::new("display-key", InverseKind::for_update())
+            .row_identity("display-key", identity)
+            .push_row(InverseRow::new(
+                PkTuple::single(PkValue::Int(7)),
+                vec![("Value".into(), PkValue::Text("before".into()))],
+            ))
+            .build();
+        let encoded = serde_json::to_vec(&plan).unwrap();
+        let decoded: InversePlan = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, plan);
     }
 
     #[test]

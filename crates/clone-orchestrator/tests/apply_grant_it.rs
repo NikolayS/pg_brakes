@@ -60,10 +60,20 @@ fn setup(tag: &str) -> Option<(String, String, Client)> {
         eprintln!("[skip] {tag}: set PG_BRAKES_IT=1 to run the DB-backed grant-apply test");
         return None;
     }
-    Some(create_seeded_db(&base_pgurl(), tag))
+    let (admin, dbname, mut client) = create_seeded_db(&base_pgurl(), tag);
+    // Grant-path tests exercise the tiny certified target: no user triggers and
+    // no inbound/outbound cascades. The shared seed deliberately contains both,
+    // so remove them for this suite rather than weakening production certification.
+    client
+        .batch_execute(
+            "DROP TABLE public.entries; \
+             DROP TRIGGER accounts_audit_aud ON public.accounts;",
+        )
+        .unwrap();
+    Some((admin, dbname, client))
 }
 
-const EVEN_WHERE: &str = "id % 2 = 0";
+const EVEN_WHERE: &str = "id IN (2, 4, 6, 8)";
 const REL: &str = "public.accounts";
 
 // ===========================================================================
@@ -153,6 +163,19 @@ fn target_checksum(url: &str, where_sql: &str) -> PkChecksum {
     b.finalize().unwrap()
 }
 
+fn exact_target_keys(url: &str, where_sql: &str) -> Vec<PkTuple> {
+    let mut client = Client::connect(url, NoTls).expect("exact-key connect");
+    client
+        .query(
+            &format!("SELECT id FROM public.accounts WHERE {where_sql} ORDER BY id"),
+            &[],
+        )
+        .expect("exact-key select")
+        .iter()
+        .map(|row| PkTuple::single(PkValue::Int(row.get::<_, i32>(0) as i64)))
+        .collect()
+}
+
 /// Build a [`BlastRadius`] UPDATE grant for `accounts` over `where_sql`, with the
 /// full effect_by_table footprint MEASURED (so the apply does not flag the audit
 /// trigger writes as drift).
@@ -176,6 +199,11 @@ fn blast_radius_for(
     let n = n as u64;
     let mut pk_set_checksum = BTreeMap::new();
     pk_set_checksum.insert("public.accounts".to_string(), cs.as_prefixed());
+    let mut exact_pk_set_by_table = BTreeMap::new();
+    exact_pk_set_by_table.insert(
+        "public.accounts".to_string(),
+        exact_target_keys(url, where_sql),
+    );
     let mut by_table = BTreeMap::new();
     by_table.insert("public.accounts".to_string(), n);
     let effect_by_table = measure_full_effect(url, forward_sql);
@@ -183,10 +211,12 @@ fn blast_radius_for(
         proposal_id: proposal_id.to_string(),
         clone_lsn: "3A/7F00C8".into(),
         staleness_lsn_bytes: 0,
+        target_identity: None,
         affected: Affected {
             by_table,
             cascade_by_table: BTreeMap::new(),
             pk_set_checksum,
+            exact_pk_set_by_table,
             effect_by_table,
             total_rows: n,
         },
@@ -208,7 +238,7 @@ fn keypair() -> (SigningKey, VerifyingKey) {
     (sk, vk)
 }
 
-const FORWARD: &str = "UPDATE public.accounts SET balance = 0 WHERE id % 2 = 0";
+const FORWARD: &str = "UPDATE public.accounts SET balance = 0 WHERE id IN (2, 4, 6, 8)";
 
 fn live_for(proposal_id: &str) -> LiveRequest {
     LiveRequest {
@@ -254,6 +284,8 @@ fn sign_grant_cap(
         session_id: live.session_id.clone(),
         proposal_id: live.proposal_id.clone(),
         dry_run_lsn: br.clone_lsn.clone(),
+        target_pk_set_checksum: br.affected.pk_set_checksum[REL].clone(),
+        target_catalog_identity: br.target_identity.clone(),
         cap,
         nonce: nonce.to_string(),
         expiry_unix_millis: expiry,
@@ -283,6 +315,7 @@ fn policy() -> PolicyConfig {
     );
     PolicyConfig {
         version: 1,
+        posture: pgb_policy::Posture::Development,
         roles,
         // No BYO primary target in this apply IT fixture (SPEC §0.5).
         primary: None,
@@ -688,34 +721,18 @@ fn five_tamper_cases_plus_no_grant_all_abort_with_no_mutation() {
 }
 
 // ===========================================================================
-//  (3) THE NEW MOAT ANCHOR — apply-time MAGNITUDE drift caught by the CAP
-//      (EPIC #91 PR-B, replacing the dropped exact-PK-set checksum). The grant +
-//      cap are for the 4-row even set; concurrent INSERTs swell `id % 2 = 0` to 5
-//      matching rows by apply time. The live write's magnitude (5 rows) exceeds the
-//      approved cap (4) → CapExceeded abort, no mutation. The self-determined
-//      predicate gate pins identity; the cap pins magnitude.
+//  (3) EXACT KEY SET — a concurrent row outside the approved literal key list can
+//      never swell or retarget the write. The cap remains an absolute backstop.
 // ===========================================================================
 
 #[test]
-fn apply_time_magnitude_drift_rejects_via_cap_no_mutation() {
+fn concurrent_insert_outside_exact_key_set_cannot_swell_write() {
     let Some((admin, dbname, _c)) = setup("grant_cap_drift") else {
         return;
     };
     let url = url_for(&admin, &dbname);
-    // Isolate the CAP as the sole magnitude anchor on the TARGET's primary channel:
-    // drop the seed's AFTER-UPDATE audit trigger so the only footprint is
-    // `accounts.upd` (which the per-channel reconciliation EXEMPTS for the target —
-    // the cap governs it). With the trigger present, a magnitude over-write would
-    // also trip the audit table's `ins` channel (also fail-closed), but here we prove
-    // the cap itself catches target-primary magnitude drift.
-    Client::connect(&url, NoTls)
-        .unwrap()
-        .batch_execute("DROP TRIGGER accounts_audit_aud ON public.accounts")
-        .unwrap();
-
     let (sk, vk) = keypair();
-    // Grant signed for the CURRENT even set {2,4,6,8} (4 rows). The human approves a
-    // cap of exactly the 4 rows they saw at dry-run.
+    // Grant signed for the exact set {2,4,6,8}; cap is exactly four rows.
     let br = blast_radius_for("p-cap-drift", &url, EVEN_WHERE, FORWARD);
     let live = live_for("p-cap-drift");
     let grant = sign_grant_cap(
@@ -729,9 +746,7 @@ fn apply_time_magnitude_drift_rejects_via_cap_no_mutation() {
     let pol = policy();
     let mut nonces = InMemoryNonceStore::new();
 
-    // MAGNITUDE DRIFT: a NEW even-id row appears AFTER the grant was signed, so the
-    // live `UPDATE … WHERE id % 2 = 0` now updates 5 accounts (the target's primary
-    // channel), over the approved cap of 4.
+    // A new row appears after approval but is absent from the literal key list.
     Client::connect(&url, NoTls)
         .unwrap()
         .batch_execute("INSERT INTO public.accounts(id, owner, balance) VALUES (10, 'drift', 5)")
@@ -756,63 +771,23 @@ fn apply_time_magnitude_drift_rejects_via_cap_no_mutation() {
         )
         .map(|_| ())
     };
-    // The grant verified (statement + cap + nonce all match), the apply txn opened,
-    // the forward op ran, but the live magnitude (5 target updates) exceeded the
-    // approved cap (4) → CapExceeded ROLLBACK, no mutation. The target's primary
-    // channel is exempt from the relative reconciliation, so the CAP is the sole catch.
-    match &result {
-        Err(GrantedApplyError::Apply(ApplyError::CapExceeded {
-            kind, cap, actual, ..
-        })) => {
-            assert_eq!(*kind, "rows");
-            assert_eq!(*cap, 4);
-            assert_eq!(
-                *actual, 5,
-                "the live write updated 5 target rows, over the cap of 4"
-            );
-        }
-        other => {
-            panic!("apply-time magnitude drift must REJECT via CapExceeded(rows), got {other:?}")
-        }
-    }
-    // No mutation: the drift row is still present, but NO balance was zeroed.
+    result.expect("an out-of-set insert cannot expand the exact-key write");
     let after = read_accounts(&url);
-    assert_eq!(
-        before_drift, after,
-        "cap-drift: no mutation (apply rolled back on CapExceeded)"
-    );
-    for (id, (_o, bal)) in &after {
-        if *id % 2 == 0 {
-            assert_ne!(
-                *bal, 0,
-                "no even account was zeroed (apply aborted on the cap)"
-            );
-        }
+    for id in [2, 4, 6, 8] {
+        assert_eq!(after[&id].1, 0, "approved exact key {id} was updated");
     }
-    eprintln!(
-        "T-grant-cap-drift PASS: concurrent inserts swelled `id % 2 = 0`'s target updates from \
-         4 (approved) to 5 → CapExceeded(rows) abort, no mutation. The cap is the \
-         absolute-magnitude anchor that replaced the dropped exact-PK-set checksum."
-    );
+    assert_eq!(after[&10], before_drift[&10], "out-of-set row untouched");
     drop_db(&admin, &dbname);
 }
 
 #[test]
 fn within_cap_concurrent_insert_still_commits_reversibly() {
-    // The companion: the SAME concurrent-insert drift, but the human approved a cap
-    // with headroom (5). The live 5-target-update write now FITS the cap → commits
-    // (the cap does not over-fire), and reverts. Proves the cap admits an
-    // approved-headroom write the OLD exact-PK-set checksum would have rejected as
-    // drift. (Trigger dropped so the cap is exercised on the target's primary channel.)
+    // A cap with headroom does not widen the exact literal key set: four approved
+    // rows commit and revert, while the concurrently inserted row remains untouched.
     let Some((admin, dbname, _c)) = setup("grant_cap_headroom") else {
         return;
     };
     let url = url_for(&admin, &dbname);
-    Client::connect(&url, NoTls)
-        .unwrap()
-        .batch_execute("DROP TRIGGER accounts_audit_aud ON public.accounts")
-        .unwrap();
-
     let (sk, vk) = keypair();
     let br = blast_radius_for("p-cap-ok", &url, EVEN_WHERE, FORWARD);
     let live = live_for("p-cap-ok");
@@ -852,8 +827,11 @@ fn within_cap_concurrent_insert_still_commits_reversibly() {
             &NoopBarrier::new(),
             &clock,
         )
-        .expect("a within-cap write (5 rows, cap 5) must commit");
-        assert_eq!(applied.rows_written, 5, "all 5 even rows zeroed within cap");
+        .expect("a within-cap exact-key write must commit");
+        assert_eq!(
+            applied.rows_written, 4,
+            "only the four exact keys are written"
+        );
         applied.inverse
     };
     // Revert restores the pre-apply state (reversibility intact under the cap path).
@@ -861,22 +839,21 @@ fn within_cap_concurrent_insert_still_commits_reversibly() {
         let mut client = Client::connect(&url, NoTls).expect("revert connect");
         let mut rconn = PgRevertConn::new(&mut client);
         let report: RevertReport = revert(&inverse, &mut rconn).expect("revert");
-        assert_eq!(report.total_restored, 5);
+        assert_eq!(report.total_restored, 4);
     }
     assert_eq!(before, read_accounts(&url), "revert restored the pre-state");
-    eprintln!("[cap-headroom] PASS: a within-cap (5-row) write committed + reverted reversibly");
+    eprintln!("[cap-headroom] PASS: exact-key write committed + reverted reversibly");
     drop_db(&admin, &dbname);
 }
 
 // ===========================================================================
-//  (4) S3 GUARDS INTACT under the grant path — a VALID grant whose apply-time
-//      barrier injects drift still aborts at guarded_apply's PK-set re-check
+//  (4) S3 GUARDS INTACT under the grant path — a VALID grant whose target drifts
+//      after approval still aborts at guarded_apply's exact PK-set re-check
 //      (the grant gate is tighten-only; it does not weaken the §4 guards).
 // ===========================================================================
 
 #[test]
 fn s3_pk_set_guard_still_fires_under_the_grant_path() {
-    use pgb_core::ClosureBarrier;
     let Some((admin, dbname, _c)) = setup("grant_s3_guard") else {
         return;
     };
@@ -886,33 +863,19 @@ fn s3_pk_set_guard_still_fires_under_the_grant_path() {
     let (sk, vk) = keypair();
     let br = blast_radius_for("p-s3", &url, EVEN_WHERE, FORWARD);
     let live = live_for("p-s3");
-    // Sign the grant; the LIVE recompute at the grant gate still matches (the drift
-    // is injected LATER, at the §10.4 barrier inside guarded_apply, AFTER the grant
-    // gate's recompute). So the grant VERIFIES, then the §4 apply-time guards inside
-    // the txn catch the barrier-injected drift → fail-closed abort.
-    //
-    // #87 / REPEATABLE READ note: the §10.4 barrier fires AFTER `conn.begin()` pins
-    // the apply's RR snapshot, so the barrier's committed `DELETE id=8` is NOT visible
-    // to the step-5 PK-set recompute (it reads the consistent snapshot) — instead the
-    // apply's `FOR UPDATE` on id=8 cannot serialize against the concurrent delete and
-    // raises SQLSTATE 40001 → `SerializationFailure`. Both are equally fail-closed
-    // aborts with NO mutation; the grant gate remains tighten-only either way. (A
-    // drift that commits BEFORE the apply snapshot — the realistic dry-run→apply
-    // window — is still caught by the PK-set re-check; this test injects at the §10.4
-    // seam, which under RR surfaces as the serialization abort.)
+    // Sign the grant, then commit target drift before the guarded apply opens its
+    // transaction. This is the realistic approval→apply window. Catalog certification
+    // now holds a DDL-conflicting relation lock for the duration of apply, so the old
+    // synchronous barrier mutation would correctly wait on that lock and deadlock the
+    // test harness itself. Pre-transaction drift exercises the intended surviving guard
+    // directly: the signed exact key set is {2,4,6,8}, while live RETURNING is {2,4,6}.
     let grant = sign_grant(&sk, &live, &br, "n-s3", 10_000);
     let pol = policy();
     let mut nonces = InMemoryNonceStore::new();
-
-    let inject_url = url.clone();
-    let barrier = ClosureBarrier::new(move |_| {
-        // Post-grant, post-gate: a matching row vanishes → the apply-time PK-set
-        // re-check INSIDE guarded_apply sees {2,4,6} ≠ grant {2,4,6,8} → abort.
-        Client::connect(&inject_url, NoTls)
-            .unwrap()
-            .batch_execute("DELETE FROM public.accounts WHERE id = 8")
-            .unwrap();
-    });
+    Client::connect(&url, NoTls)
+        .unwrap()
+        .batch_execute("DELETE FROM public.accounts WHERE id = 8")
+        .unwrap();
 
     let mut client = Client::connect(&url, NoTls).expect("apply connect");
     let result = {
@@ -927,34 +890,30 @@ fn s3_pk_set_guard_still_fires_under_the_grant_path() {
             REL,
             &br,
             &mut conn,
-            &barrier,
+            &NoopBarrier::new(),
             &MockClock::starting_at(5_000),
         )
         .map(|_| ())
     };
-    // The grant VERIFIED (nonce consumed), but a §4 apply-time guard inside
-    // guarded_apply caught the barrier-injected drift → fail-closed abort. EPIC #91
-    // PR-B dropped the apply-time PK-set re-check; under REPEATABLE READ the
-    // post-snapshot barrier `DELETE id=8` makes the apply's `FOR UPDATE id=8` unable
-    // to serialize → SerializationFailure (40001). This proves the grant gate did NOT
-    // weaken the surviving §4 guards (RR isolation + the fail-closed pre-image seam).
+    // The grant verified (nonce consumed), but the live exact key set diverged from
+    // the rehearsed and signed set. The entire forward UPDATE rolls back.
     match result {
-        Err(GrantedApplyError::Apply(ApplyError::SerializationFailure)) => {
+        Err(GrantedApplyError::Apply(ApplyError::ExactKeySetDrift {
+            expected, actual, ..
+        })) => {
+            assert_eq!(expected.len(), 4);
+            assert_eq!(actual.len(), 3);
             eprintln!(
-                "S3-guard-intact PASS: grant verified, then under REPEATABLE READ the §10.4 \
-                 barrier-injected concurrent DELETE made the apply's FOR UPDATE unable to \
-                 serialize → SerializationFailure (40001) ABORT. Still fail-closed, no mutation; \
-                 the grant gate is tighten-only and did NOT weaken the surviving §4 guards."
+                "S3-guard-intact PASS: grant verified, then exact key-set drift \
+                 {{2,4,6,8}}→{{2,4,6}} aborted and rolled back the live UPDATE."
             );
         }
-        other => panic!(
-            "expected a fail-closed S3 abort (SerializationFailure under RR) on the barrier-injected \
-             concurrent DELETE under the grant path, got {other:?}"
-        ),
+        other => {
+            panic!("expected a fail-closed ExactKeySetDrift under the grant path, got {other:?}")
+        }
     }
-    assert_eq!(barrier.crossings(), 1, "barrier crossed once");
-    // No even account was zeroed (apply rolled back); only the injected DELETE of
-    // id=8 persisted (a separate committed txn, not the apply's doing).
+    // No even account was zeroed (apply rolled back); only the pre-apply DELETE of
+    // id=8 persists (a separate committed transaction).
     let after = read_accounts(&url);
     for (id, (_o, bal)) in &after {
         if *id % 2 == 0 {
@@ -963,7 +922,7 @@ fn s3_pk_set_guard_still_fires_under_the_grant_path() {
     }
     assert!(
         !after.contains_key(&8),
-        "the barrier's own DELETE persisted"
+        "the pre-apply drift DELETE persisted"
     );
     assert!(before.contains_key(&8));
     drop_db(&admin, &dbname);

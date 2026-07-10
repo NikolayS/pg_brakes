@@ -14,7 +14,7 @@ pub enum ProtocolError {
     Io(#[from] io::Error),
 
     /// A length-prefixed frame declared a length we will not honor (too small
-    /// to contain its own header, or larger than [`crate::codec::MAX_FRAME_LEN`]).
+    /// to contain its own header, or larger than the startup/tagged product cap).
     #[error("invalid frame length: {0}")]
     InvalidLength(i32),
 

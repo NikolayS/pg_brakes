@@ -1,4 +1,4 @@
-//! External WORM/transparency anchor + KMS key-separation + secret-store tests
+//! Chain-head anchoring seam + local Development HMAC/secret-store tests.
 //! (SPEC §3, §4, §10.9; issue #54, S4).
 //!
 //! S1 (`tests/chain.rs`) proves *within-chain* tamper detection: editing or
@@ -7,13 +7,12 @@
 //! re-hash and re-link *every* record around the edit — so the rewritten chain
 //! verifies clean on its own. The S1 hash chain alone cannot catch that.
 //!
-//! The defence is an **external anchor**: on an interval (driven by the injected
-//! `core::Clock`, never a wall clock) we sign the current chain head with a
-//! KMS-held key the DB operator cannot reach, and publish the signed head to an
-//! append-only/WORM sink with independent retention. A full-chain rewrite
-//! produces a *different* head than the one already anchored, so verifying the
-//! chain against the anchored head **fails** — the attacker cannot forge the
-//! signature over the original head.
+//! A future production defence would publish a signed head to an independently
+//! retained sink using separately controlled key custody. These tests exercise
+//! only the algorithm with local HMAC material and a local file/in-memory Adapter.
+//! A full-chain rewrite produces a different head and is detected while the prior
+//! local head and secret remain trustworthy; deletion/replacement permits a new
+//! baseline.
 //!
 //! These tests are DB-free and deterministic (no `PG_BRAKES_IT`, no wall
 //! clock). The env-gated PG18 path lives in `tests/pg_meta_it.rs`.
@@ -97,7 +96,7 @@ fn anchored_head_detects_full_chain_rewrite() {
     let chain = seed_chain(&clock);
 
     // The operator anchors the *honest* head once (interval tick), signing it
-    // with the KMS key and publishing to the WORM sink.
+    // with the local development key and appending to the Development Anchor.
     let signer = signer_from_store();
     let mut worm = WormAnchor::new();
     let mut anchorer = Anchorer::new(signer, /* interval */ 60_000);
@@ -161,7 +160,7 @@ fn anchored_head_detects_full_chain_rewrite() {
         "rewrite must change the head hash"
     );
 
-    // THE DETECTION: verifying the FORGED chain against the WORM-anchored head
+    // THE DETECTION: verifying the forged chain against the previously anchored head
     // FAILS — the anchored head is the honest one and the attacker cannot forge
     // the signature over it.
     let forged_v =
@@ -188,7 +187,7 @@ fn anchored_head_detects_full_chain_rewrite() {
 }
 
 // ---------------------------------------------------------------------------
-// The anchor's own signature must be valid + WORM (append-only, tamper-evident).
+// The anchor entry's signature must validate. This does not confer WORM storage.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -211,15 +210,14 @@ fn tampered_anchor_signature_is_rejected() {
     let v = verify_against_anchor(&chain, &tampered);
     assert!(
         matches!(v, Err(AnchorError::BadSignature { .. })),
-        "a head swapped in the WORM sink without a valid KMS signature is rejected, got {v:?}"
+        "a head swapped in the Development Anchor without a valid local-key signature is rejected, got {v:?}"
     );
 }
 
 #[test]
-fn worm_anchor_is_append_only() {
-    // The WORM stand-in models object-lock: published anchor entries can be
-    // appended and read, but never mutated or deleted in place — there is no
-    // such method on the trait, and the local impl exposes none.
+fn development_anchor_interface_appends_entries() {
+    // The Rust Interface appends and reads entries. This unit-level API shape is
+    // not object lock or independent retention; the backing file can be deleted.
     let clock = MockClock::starting_at(1_000);
     let chain = seed_chain(&clock);
     let signer = signer_from_store();
@@ -281,7 +279,7 @@ fn anchoring_respects_the_injected_clock_interval() {
         .maybe_anchor(&chain, clock.monotonic_millis(), &mut worm)
         .unwrap();
     assert!(a1.is_none(), "before the interval elapses, no re-anchor");
-    assert_eq!(worm.entries().len(), 1, "no new WORM entry mid-interval");
+    assert_eq!(worm.entries().len(), 1, "no new anchor entry mid-interval");
 
     // t=1000: interval elapsed -> a new anchor is published.
     clock.advance(500);
@@ -292,18 +290,18 @@ fn anchoring_respects_the_injected_clock_interval() {
     assert_eq!(
         worm.entries().len(),
         2,
-        "a second WORM entry at the boundary"
+        "a second anchor entry at the boundary"
     );
 }
 
 // ---------------------------------------------------------------------------
-// KEY SEPARATION — the audited / DB-operator principal can neither sign a head
-// nor produce a valid anchor. Type-level: the signing capability has no public
-// ctor, no Deserialize, no Default. Runtime: the operator principal is rejected.
+// LOCAL CAPABILITY DISCIPLINE — the Adapter rejects one configured principal
+// label and exposes no public raw-key constructor. This is not authenticated
+// identity or production key separation; SecretStore::get returns raw bytes.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn operator_principal_cannot_obtain_the_signer() {
+fn local_operator_principal_label_is_rejected() {
     // Attempting to load the signing capability *as the audited DB-operator
     // principal* is rejected — the key is KMS-held and separated from the
     // operator (SPEC §10.9: "signing key ... never on the DB host").
@@ -352,12 +350,10 @@ fn secret_store_hides_key_material_and_rotates() {
 }
 
 #[test]
-fn worm_file_anchor_persists_and_reloads() {
-    // The local WORM stand-in is an append-only, object-locked *file*: anchors
-    // published to it survive a reload (independent retention), and the reloaded
-    // anchor still verifies an honest chain. This is the file-backed sibling of
-    // the in-memory `WormAnchor`; production target is S3 object-lock /
-    // transparency log (documented in deploy/).
+fn development_anchor_file_persists_and_reloads() {
+    // The ordinary local file survives a normal reload and the reloaded entry
+    // still verifies an honest chain. Deletion/replacement permits re-baselining;
+    // no production retention-enforced Adapter is implemented.
     let dir = std::env::temp_dir().join(format!("pgb_worm_it_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("anchor.worm");
@@ -368,7 +364,7 @@ fn worm_file_anchor_persists_and_reloads() {
     let signer = signer_from_store();
 
     {
-        let mut worm = WormAnchor::open_file(&path).expect("open worm file");
+        let mut worm = WormAnchor::open_file(&path).expect("open Development Anchor file");
         let mut anchorer = Anchorer::new(signer, 60_000);
         anchorer
             .maybe_anchor(&chain, clock.monotonic_millis(), &mut worm)
@@ -376,7 +372,7 @@ fn worm_file_anchor_persists_and_reloads() {
             .expect("anchor to file");
     }
     // Reopen from disk — the anchor entry is still there and still verifies.
-    let reloaded = WormAnchor::open_file(&path).expect("reopen worm file");
+    let reloaded = WormAnchor::open_file(&path).expect("reopen Development Anchor file");
     assert_eq!(
         reloaded.entries().len(),
         1,
@@ -394,7 +390,7 @@ fn worm_file_anchor_persists_and_reloads() {
     assert_eq!(
         reloaded2.entries().len(),
         1,
-        "reopen never truncates the WORM file"
+        "reopen never truncates the local Development Anchor file"
     );
 
     let _ = std::fs::remove_file(&path);

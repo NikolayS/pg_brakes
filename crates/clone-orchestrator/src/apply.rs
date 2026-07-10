@@ -1,10 +1,10 @@
 //! The guarded-apply engine (SPEC §4, §10.2, §10.3, §10.4, §1 honest recovery).
 //!
-//! This is the *reversible half of the moat*: once a [`Proposal`] has passed the
-//! dry-run ([`crate::dry_run`]) and yielded a [`BlastRadius`], [`guarded_apply`]
-//! applies it on the **primary** under a closed set of guards, and returns the
-//! typed-inverse ([`pgb_core::InversePlan`]) the revert (#37) will use. Nothing
-//! is committed unless every guard passes.
+//! Once a [`Proposal`] has passed the served Exact-key Certified Write Envelope
+//! and rehearsal, [`guarded_apply`] applies it on the primary under transaction
+//! guards and returns the typed inverse used by operator-authorized recovery.
+//! The v0.1 served path is Experimental Write only; this module is not a claim
+//! that arbitrary PostgreSQL writes are reversible.
 //!
 //! # The guarded-apply contract (SPEC §4, in order)
 //!
@@ -12,68 +12,54 @@
 //!    PITR is *not* enabled we do **not** fabricate a fence; the typed-inverse is
 //!    the documented undo (SPEC §1 honest-recovery: the typed-inverse is cheap +
 //!    fast; PITR is a last-resort that requires the customer to run continuous WAL
-//!    archiving + a tested restore). We never market both as cheap.
+//!    archiving + a tested restore).
 //! 2. **`BEGIN`** a single apply txn and `SET LOCAL statement_timeout` ≈ **3× the
 //!    dry-run `duration_ms`** (so a slow apply aborts with **no partial commit**,
 //!    SPEC §3 deterministic floor) — clamped to a sane floor so a sub-millisecond
 //!    dry-run still leaves a usable budget.
-//! 3. **[`ApplyBarrier::pause_point`]** between prepare and apply — production is a
+//! 3. **[`ApplyBarrier::pause_point`]** between prepare and apply — the served Adapter is a
 //!    no-op; the drift tests inject through this seam (SPEC §10.4).
 //! 4. **Apply with `RETURNING`** — capture the **pre-image** (for the
 //!    typed-inverse, §10.3 `{pk, before_image}`); the forward op writes the rows the
 //!    grant-bound, self-determined predicate selects.
-//! 5. **Absolute cap enforcement (EPIC #91 PR-B — the new magnitude anchor)** —
+//! 5. **Exact target-key reconciliation** — compare the live `RETURNING` key set
+//!    with the complete typed key set observed during rehearsal and committed to
+//!    by the signed checksum. Any addition, removal, or substitution aborts.
+//! 6. **Absolute cap enforcement** —
 //!    measure the live write's absolute magnitude **inside the apply txn**: the
 //!    summed `pg_stat_xact_n_tup_{ins,upd,del}` deltas across the FULL footprint
 //!    (rows) **and** the apply txn's WAL-byte generation. If either exceeds the
 //!    human-approved [`pgb_core::WriteCap`] → **ABORT (`CapExceeded`, ROLLBACK)**.
-//!    This is the absolute-magnitude pin that replaced the dropped exact-PK-set
-//!    checksum: the self-determined-predicate gate fixes row *identity*, the cap
-//!    bounds row *magnitude*, and a write that grew past what the human approved (a
-//!    concurrent-insert-swollen `id`-range, etc.) can no longer commit.
-//! 6. **Symmetric full-effect reconciliation (`pg_stat_xact_*` tuple deltas)** —
-//!    the dry-run measures the FULL blast radius (cascades + trigger effects) via
-//!    per-relation `pg_stat_xact_n_tup_{ins,upd,del}` deltas; the apply measures
-//!    the **same** deltas inside the apply txn and reconciles them against the
-//!    prediction. **ABORT** if ANY relation **not** in the predicted blast radius
-//!    shows a change (the AFTER-trigger `DELETE id=7` out of predicate, or a
-//!    trigger wiping a separate `mirror` table — both invisible to the target's
-//!    `RETURNING`), OR any predicted relation changed **more** than predicted on a
-//!    destructive channel (an unguarded cascade that destroyed post-snapshot child
-//!    rows, an op-type substitution). This is the **relative** effect check; with
-//!    the pre-image coverage it carries the "0 catastrophic data-loss FN" property.
-//! 7. *(removed in PR-B)* the `RETURNING` exact-written-set checksum check — it
-//!    pinned the exact row *identity* set, which the self-determined-predicate gate
-//!    now fixes structurally; the cap (step 5) pins magnitude.
-//! 8. **Full reversible pre-image capture** — the typed-inverse must cover **every
-//!    changed row across ALL affected tables** (target + cascades), FK-ordered, so
-//!    the revert (#37) fully restores. If any committed change cannot be captured
-//!    as a reversible pre-image → **ABORT** (fail-closed: we never commit a change
-//!    we cannot certifiably undo). The pre-image is read from the ACTUAL row
-//!    values (so a BEFORE-trigger value rewrite cannot desync the inverse).
-//! 9. **`COMMIT`** only if every check passes; else **`ROLLBACK`**.
-//! 10. **Refused-op default-deny** — anything outside the closed certified action
+//! 7. **Symmetric full-effect reconciliation (`pg_stat_xact_*` tuple deltas)** —
+//!    compare every relation and operation channel with the rehearsed footprint;
+//!    writes outside that footprint and destructive amplification abort.
+//! 8. **Full-row target pre-image capture** — the served envelope admits one
+//!    ordinary table and excludes triggers, cascades, rules, RLS, partitions,
+//!    foreign tables, generated/identity columns, and secondary indexes. Broader
+//!    multi-relation primitives remain internal/test surface, not a supported
+//!    write envelope.
+//! 9. **Recovery precommit** — build the typed inverse and require its durable
+//!    recovery journal write to succeed while the primary transaction is open.
+//! 10. **`COMMIT`** only if every check passes; else **`ROLLBACK`**.
+//! 11. **Refused-op default-deny** — anything outside the closed certified action
 //!     set ([`pgb_core::certify`]) is refused and **never applied**.
 //!
-//! # EPIC #91 PR-B — checksum dropped, cap added (atomically)
+//! # Exact-set approval and bounded magnitude
 //!
-//! The apply-time exact-PK-set re-check (former step 5) + the `RETURNING`
-//! written-set check (former step 7) are **removed** together with the dropped
-//! `blast_radius_checksum`. In their place the absolute **cap** (step 5 above) pins
-//! magnitude and the **self-determined-predicate gate** (in
-//! `pgb_clone_orchestrator::predicate`, enforced at dry-run + the grant-apply path)
-//! pins identity. The `pg_stat_xact_*` reconciliation (step 6), the pre-image
-//! capture + coverage guards (step 8/8b), and the full §14.3 grant verification are
-//! all **kept** — so the change is net **tighten-only**: at no point is magnitude
-//! unpinned (the cap is enforced in the same change that drops the checksum).
+//! Identity is pinned twice: the accepted SQL language permits only explicit
+//! primary-key equality/list predicates, and the live `RETURNING` keys must exactly
+//! match the rehearsed typed set whose checksum is signed. The cap independently
+//! bounds magnitude. These checks complement full-effect reconciliation and
+//! full-row pre-image coverage; none is treated as a proof over unsupported
+//! PostgreSQL behavior.
 //!
 //! # The seam
 //!
 //! Like [`crate::dry_run`] is DB-free and drives a [`crate::Rehearsal`], this
 //! engine is DB-free and drives an [`ApplyConn`]: the engine owns the *ordering
-//! and the guard decisions*; the connection owns the SQL. Production grows a
-//! tokio-backed `ApplyConn`; the env-gated integration tests
-//! (`apply_it.rs`, `PG_BRAKES_IT=1`) implement it against real PostgreSQL 18, and
+//! and guard decisions*; the connection owns the SQL. The shipped PostgreSQL
+//! Adapter is exercised by env-gated integration tests
+//! (`apply_it.rs`, `PG_BRAKES_IT=1`), and
 //! the unit tests here implement an in-memory one that can inject every drift +
 //! the `statement_timeout` fire deterministically. The barrier seam
 //! ([`ApplyBarrier`]) is crossed at the §10.4 point in both.
@@ -83,7 +69,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use pgb_core::inverse::{InversePlanBuilder, Operation, certify};
 use pgb_core::{
     ApplyBarrier, BlastRadius, Clock, InverseKind, InversePlan, InverseRow, OpCounts, PkChecksum,
-    PkSetBuilder, PkTuple, RefusedOp, WriteCap,
+    PkSetBuilder, PkTuple, RefusedOp, RowIdentity, WriteCap,
 };
 
 use crate::dry_run::WriteKind;
@@ -111,9 +97,14 @@ pub fn statement_timeout_ms(dry_run_duration_ms: u64) -> u64 {
         .max(MIN_STATEMENT_TIMEOUT_MS)
 }
 
-/// Why a guarded apply aborted or was refused. **Every variant means nothing was
-/// committed** — the apply path is fail-closed, so on any of these the primary is
-/// byte-for-byte unchanged (the txn was rolled back, or never opened).
+/// Why a guarded apply aborted, was refused, or has an unknown commit outcome.
+/// Every variant except [`ApplyError::CommitOutcomeUnknown`] means the apply
+/// transaction did not commit its table changes (it rolled back or never
+/// opened). An acknowledgement failure during `COMMIT` is inherently ambiguous;
+/// callers must preserve the pre-commit Recovery Receipt and reconcile it.
+/// Transaction rollback is not a sandbox for unsupported sequence, remote,
+/// external, or filesystem effects; the served envelope excludes SQL shapes
+/// that could invoke them.
 #[derive(Debug, thiserror::Error)]
 pub enum ApplyError {
     /// The proposal's operation is outside the closed certified action set
@@ -122,9 +113,8 @@ pub enum ApplyError {
     #[error("REFUSED: {0}")]
     Refused(#[from] RefusedOp),
 
-    /// **The live write's absolute magnitude EXCEEDED the approved cap** (EPIC #91
-    /// PR-B) — the new absolute-magnitude anchor that replaced the dropped exact-PK-set
-    /// checksum. Measured **inside the apply txn**, before commit, from the
+    /// **The live write's absolute magnitude EXCEEDED the approved cap**. Measured
+    /// **inside the apply txn**, before commit, from the
     /// `pg_stat_xact_*` row deltas (`kind = "rows"`) summed across the full footprint
     /// **and** the apply txn's WAL-byte generation (`kind = "wal_bytes"`). The human
     /// approved a [`pgb_core::WriteCap`]; if the live magnitude is larger (e.g.
@@ -259,6 +249,21 @@ pub enum ApplyError {
         pk: String,
     },
 
+    /// The live `RETURNING` key set differs from the exact typed set observed by
+    /// rehearsal and approved by the operator. Any addition, removal, or
+    /// substitution aborts before commit.
+    #[error(
+        "GUARD ABORT (exact PK-set drift on `{relation}`): expected {expected:?}, actual {actual:?}"
+    )]
+    ExactKeySetDrift {
+        /// Catalog/display relation whose key set drifted.
+        relation: String,
+        /// Rehearsed and approved typed key set.
+        expected: Vec<PkTuple>,
+        /// Actual typed key set returned by the live write.
+        actual: Vec<PkTuple>,
+    },
+
     /// **The apply txn hit a serialization failure** (SQLSTATE `40001`) under
     /// REPEATABLE READ isolation (step 2). A concurrent transaction made the apply's
     /// snapshot unable to serialize (e.g. a first-updater-wins conflict on a
@@ -288,6 +293,19 @@ pub enum ApplyError {
     #[error("INVALID GRANT: {0}")]
     InvalidGrant(String),
 
+    /// Durable recovery material could not be persisted before commit. The apply
+    /// transaction is rolled back, so a write never commits without its inverse.
+    #[error("RECOVERY JOURNAL ABORT: {0}")]
+    Recovery(String),
+
+    /// PostgreSQL did not provide an unambiguous acknowledgement for `COMMIT`.
+    /// The transaction may have committed; durable recovery remains `STAGED`
+    /// and no caller may report an ordinary blocked/failed apply.
+    #[error(
+        "APPLY COMMIT OUTCOME UNKNOWN: PostgreSQL did not unambiguously acknowledge COMMIT: {0}"
+    )]
+    CommitOutcomeUnknown(String),
+
     /// The underlying connection failed (DB error etc.). Surfaced as a string so
     /// the engine stays DB-free; the txn is always rolled back before this is
     /// returned.
@@ -309,6 +327,10 @@ pub struct CapturedRow {
     pub pk: PkTuple,
     /// The full ordered pre-image `(column_name, before_value)` pairs.
     pub before_image: Vec<(String, pgb_core::inverse::ImageValue)>,
+    /// Full row image returned immediately after an UPDATE. Persisted with the
+    /// inverse as the current-state/CAS guard for later recovery. Empty for a
+    /// DELETE, where successful re-insertion already requires key absence.
+    pub after_image: Vec<(String, pgb_core::inverse::ImageValue)>,
 }
 
 /// What the forward op produced: the rows it actually wrote (from `RETURNING`),
@@ -316,6 +338,8 @@ pub struct CapturedRow {
 /// and the §10.5(a) written-set checksum.
 #[derive(Debug, Clone)]
 pub struct ForwardResult {
+    /// Catalog-derived identity of the target relation used for capture.
+    pub target_identity: RowIdentity,
     /// The **target** rows the forward op actually wrote, in `RETURNING` order
     /// (with the actual pre-image — post-BEFORE-trigger old values).
     pub written: Vec<CapturedRow>,
@@ -325,6 +349,8 @@ pub struct ForwardResult {
     /// `UPDATE` with no cascades. The connection populates this symmetrically with
     /// what the dry-run measured in `cascade_by_table`.
     pub cascade_preimages: BTreeMap<String, Vec<CapturedRow>>,
+    /// Catalog-derived identities for cascade relations whose rows were captured.
+    pub cascade_identities: BTreeMap<String, RowIdentity>,
     /// The **columns the forward op mutated on the target** (the UPDATE SET-clause
     /// targets, S5 #75). The connection fills this so the engine's step-8 coverage
     /// guard can verify — defense-in-depth, even if the dry-run column gate were
@@ -340,10 +366,12 @@ impl ForwardResult {
     /// Convenience constructor for a target-only forward result (no cascades, no
     /// declared written-column set — the column guard then enforces only the
     /// non-empty-pre-image floor).
-    pub fn new(written: Vec<CapturedRow>) -> Self {
+    pub fn new(target_identity: RowIdentity, written: Vec<CapturedRow>) -> Self {
         ForwardResult {
+            target_identity,
             written,
             cascade_preimages: BTreeMap::new(),
+            cascade_identities: BTreeMap::new(),
             written_columns: Vec::new(),
         }
     }
@@ -410,10 +438,10 @@ impl RelationChange {
 /// the SQL. An implementation runs everything against **one** apply transaction:
 /// [`begin`](ApplyConn::begin) opens it and sets `statement_timeout`, the
 /// recompute / forward / commit / rollback methods run within it. The engine
-/// guarantees it calls them in the §4 order and rolls back on any guard failure.
+/// calls them in the specified order and requests rollback on guard failure.
 ///
-/// Production grows a tokio-backed impl; the env-gated integration tests
-/// implement it against real PG18; the unit tests use an in-memory one.
+/// The shipped PostgreSQL Adapter is covered by env-gated integration tests; unit
+/// tests use an in-memory implementation.
 pub trait ApplyConn {
     /// **Step 1 — PITR fence.** Create a named restore point
     /// (`pg_create_restore_point(label)`) and return its LSN. Only called when
@@ -457,15 +485,25 @@ pub trait ApplyConn {
         None
     }
 
+    /// Resolve and certify the exact target row identity from `pg_catalog` before
+    /// the apply transaction opens. The real Adapter also refuses an UPDATE that
+    /// assigns to this key column. No generated apply/revert SQL may infer identity
+    /// from a conventional name such as `id`.
+    fn certified_target(
+        &mut self,
+        kind: WriteKind,
+        relation: &str,
+    ) -> Result<RowIdentity, ApplyError>;
+
     /// **Step 4 — run the forward op with `RETURNING`**, capturing each written
-    /// row's PK + full pre-image, **and the pre-images of every cascade-affected
-    /// child row** (captured before the forward op deletes them, so the inverse can
-    /// re-insert them). Returns the [`ForwardResult`].
+    /// row's PK + full pre-image. The lower-level Interface can also carry
+    /// cascade-child pre-images for legacy/internal tests, but the served v0.1
+    /// envelope refuses cascades. Returns the [`ForwardResult`].
     ///
     /// `cascade_relations` is the set of `cascade_by_table` relations the dry-run
     /// recorded; the connection captures each one's pre-image FK-ordered so the
-    /// typed-inverse fully restores. The pre-image MUST be read from the ACTUAL row
-    /// values (so a BEFORE-trigger value rewrite cannot desync the inverse).
+    /// typed inverse can route captured rows. The served envelope supplies no
+    /// cascade relations or triggers. Pre-images must come from actual row values.
     ///
     /// If the server aborts the statement for exceeding `statement_timeout`, this
     /// MUST return [`ApplyError::Timeout`] (and leave the txn aborted; the engine
@@ -473,7 +511,7 @@ pub trait ApplyConn {
     fn apply_forward(
         &mut self,
         kind: WriteKind,
-        relation: &str,
+        target: &RowIdentity,
         cascade_relations: &[String],
     ) -> Result<ForwardResult, ApplyError>;
 
@@ -553,6 +591,34 @@ pub struct AppliedWrite {
     pub statement_timeout_ms: u64,
 }
 
+/// Pre-commit Seam for durable typed-inverse persistence.
+///
+/// The Module invokes this only after every guard has passed and the complete
+/// [`InversePlan`] has been built, but before the primary transaction commits.
+/// Returning an error aborts and rolls back the write.
+pub trait RecoveryJournal {
+    /// Durably persist recovery material for `proposal_id` before commit.
+    fn persist_before_commit(
+        &mut self,
+        proposal_id: &str,
+        inverse: &InversePlan,
+    ) -> Result<(), ApplyError>;
+}
+
+/// Adapter used by callers that have not enabled durable recovery yet.
+#[derive(Debug, Default)]
+pub struct NoopRecoveryJournal;
+
+impl RecoveryJournal for NoopRecoveryJournal {
+    fn persist_before_commit(
+        &mut self,
+        _proposal_id: &str,
+        _inverse: &InversePlan,
+    ) -> Result<(), ApplyError> {
+        Ok(())
+    }
+}
+
 /// The forward operation described to [`certify`] from the dry-run record. Maps
 /// the [`WriteKind`] + the §10.1 facts (reversible, PK-bearing) onto the
 /// certified-action vocabulary so the default-deny gate (§10.3) is the *single*
@@ -600,6 +666,36 @@ pub fn guarded_apply(
     barrier: &dyn ApplyBarrier,
     clock: &dyn Clock,
 ) -> Result<AppliedWrite, ApplyError> {
+    let mut recovery = NoopRecoveryJournal;
+    guarded_apply_with_recovery(
+        proposal_id,
+        kind,
+        relation,
+        dry_run,
+        cap,
+        pitr,
+        conn,
+        &mut recovery,
+        barrier,
+        clock,
+    )
+}
+
+/// Apply under the deterministic floor and persist the complete typed inverse
+/// through `recovery` before committing the primary transaction.
+#[allow(clippy::too_many_arguments)]
+pub fn guarded_apply_with_recovery(
+    proposal_id: &str,
+    kind: WriteKind,
+    relation: &str,
+    dry_run: &BlastRadius,
+    cap: WriteCap,
+    pitr: PitrConfig,
+    conn: &mut dyn ApplyConn,
+    recovery: &mut dyn RecoveryJournal,
+    barrier: &dyn ApplyBarrier,
+    clock: &dyn Clock,
+) -> Result<AppliedWrite, ApplyError> {
     // (0) Cross-check the grant + assemble the FULL predicted blast radius
     //     (target + every cascade relation) the apply will measure against.
     if dry_run.proposal_id != proposal_id {
@@ -635,7 +731,7 @@ pub fn guarded_apply(
         });
     }
 
-    // (10) Refused-op default-deny — BEFORE touching the DB. Anything outside the
+    // (11) Refused-op default-deny — BEFORE touching the DB. Anything outside the
     //      closed certified action set is refused and never applied (§10.3).
     let op = operation_from_dry_run(kind, dry_run);
     certify(&op)?; // Err(RefusedOp) → ApplyError::Refused, no txn opened.
@@ -653,16 +749,36 @@ pub fn guarded_apply(
     let timeout_ms = statement_timeout_ms(dry_run.duration_ms);
     conn.begin(timeout_ms)?;
 
+    // (2b) Resolve, lock, then certify catalog identity inside the apply
+    // transaction. The production Adapter takes a relation lock before checking
+    // triggers/rules/constraints, closing the DDL race between certification and
+    // forward execution. Any certification failure rolls the transaction back.
+    let target = match conn.certified_target(kind, relation) {
+        Ok(target) => target,
+        Err(error) => {
+            let _ = conn.rollback();
+            return Err(error);
+        }
+    };
+
     // From here on, every early return MUST roll back. We funnel the guarded body
     // through a helper so a single match handles rollback-on-error.
-    let outcome = guarded_body(kind, relation, &predicted, cap, conn, barrier);
+    let outcome = guarded_body(kind, relation, &target, &predicted, cap, conn, barrier);
 
     match outcome {
         Ok(forward) => {
-            // (9) Every guard passed → COMMIT.
-            conn.commit()?;
+            // Build all recovery material while the transaction is still open.
+            // Durable recovery can insert its write-ahead persistence hook between
+            // this point and COMMIT without changing identity/capture semantics.
             let inverse = build_inverse(kind, relation, &predicted, &forward);
             let apply_checksum = forward.written_checksum(relation)?;
+            if let Err(error) = recovery.persist_before_commit(proposal_id, &inverse) {
+                let _ = conn.rollback();
+                return Err(error);
+            }
+            // (9) Every guard passed and recovery material is complete → COMMIT.
+            conn.commit()
+                .map_err(|error| ApplyError::CommitOutcomeUnknown(error.to_string()))?;
             Ok(AppliedWrite {
                 proposal_id: proposal_id.to_string(),
                 rows_written: forward.written.len() as u64,
@@ -688,6 +804,11 @@ pub fn guarded_apply(
 /// fired trigger wrote to (e.g. an audit table). This is what makes the apply-time
 /// re-check **symmetric** with the dry-run's full-blast-radius measurement.
 struct PredictedBlastRadius {
+    /// Catalog identity observed on the rehearsal clone and carried in the
+    /// approval material.
+    target_identity: Option<RowIdentity>,
+    /// Exact typed target keys observed by rehearsal and approved by the grant.
+    target_exact_keys: Vec<PkTuple>,
     /// Cascade relations (`cascade_by_table`), each with its dry-run checksum. The
     /// apply captures each one's pre-images for the full inverse. (The checksum is
     /// retained for the structural "every cascade has a computable PK set" validation
@@ -714,13 +835,46 @@ impl PredictedBlastRadius {
     /// any write would be "unpredicted").
     fn from_grant(dry_run: &BlastRadius, target: &str) -> Result<Self, ApplyError> {
         let affected = &dry_run.affected;
-        // The target must still have a computable PK set recorded (the dry-run refuses
-        // a PK-less target). We no longer re-check it at apply time (PR-B dropped the
-        // exact-set re-check), but its ABSENCE means a PK-less/un-keyable write reached
-        // here — reject fail-closed.
-        if !affected.pk_set_checksum.contains_key(target) {
-            return Err(ApplyError::InvalidGrant(format!(
+        // The signed grant binds this checksum. Re-hash the disclosed exact set
+        // below before trusting it; cardinality alone would permit a same-count
+        // key substitution in a tampered blast-radius payload.
+        let target_checksum = affected.pk_set_checksum.get(target).ok_or_else(|| {
+            ApplyError::InvalidGrant(format!(
                 "blast-radius has no pk_set_checksum for target `{target}`"
+            ))
+        })?;
+        let mut target_exact_keys = affected
+            .exact_pk_set_by_table
+            .get(target)
+            .cloned()
+            .ok_or_else(|| {
+                ApplyError::InvalidGrant(format!(
+                    "blast-radius has no exact rehearsed PK set for target `{target}`"
+                ))
+            })?;
+        target_exact_keys.sort();
+        target_exact_keys.dedup();
+        if target_exact_keys.len() as u64 != affected.by_table.get(target).copied().unwrap_or(0) {
+            return Err(ApplyError::InvalidGrant(format!(
+                "blast-radius exact PK set cardinality does not match target `{target}` row count"
+            )));
+        }
+        let mut exact_set = PkSetBuilder::for_relation(target);
+        for key in &target_exact_keys {
+            exact_set.push(key.clone()).map_err(|error| {
+                ApplyError::InvalidGrant(format!(
+                    "blast-radius exact PK set for target `{target}` is invalid: {error}"
+                ))
+            })?;
+        }
+        let disclosed_checksum = exact_set.finalize().map_err(|error| {
+            ApplyError::InvalidGrant(format!(
+                "blast-radius exact PK set for target `{target}` cannot be hashed: {error}"
+            ))
+        })?;
+        if disclosed_checksum.as_prefixed() != target_checksum.as_str() {
+            return Err(ApplyError::InvalidGrant(format!(
+                "blast-radius exact PK set for target `{target}` does not match its signed checksum"
             )));
         }
 
@@ -751,6 +905,8 @@ impl PredictedBlastRadius {
         }
 
         Ok(PredictedBlastRadius {
+            target_identity: dry_run.target_identity.clone(),
+            target_exact_keys,
             cascades,
             effect_by_table: affected.effect_by_table.clone(),
         })
@@ -768,22 +924,22 @@ impl PredictedBlastRadius {
 fn guarded_body(
     kind: WriteKind,
     relation: &str,
+    target: &RowIdentity,
     predicted: &PredictedBlastRadius,
     cap: WriteCap,
     conn: &mut dyn ApplyConn,
     barrier: &dyn ApplyBarrier,
 ) -> Result<ForwardResult, ApplyError> {
+    if let Some(expected) = &predicted.target_identity
+        && (!expected.is_catalog_bound() || target != expected)
+    {
+        return Err(ApplyError::InvalidGrant(format!(
+            "catalog identity drift for `{relation}`: rehearsed {expected:?}, locked primary {target:?}"
+        )));
+    }
     // (3) The §10.4 seam: cross the barrier between prepare and apply. Production
     //     is a no-op; the drift tests mutate world state here.
     barrier.pause_point("between dry_run and apply");
-
-    // NOTE (EPIC #91 PR-B): the former step-5 apply-time PK-set re-check (and the
-    // step-7 RETURNING written-set check) are REMOVED with the dropped exact-PK-set
-    // checksum. Identity-steerability is foreclosed structurally by the
-    // self-determined-predicate gate (grant-bound WHERE references only the immutable
-    // PK), and absolute magnitude is pinned by the cap (below). The relative
-    // `pg_stat_xact_*` reconciliation + the reversible pre-image coverage (kept) carry
-    // the rest of the floor.
 
     // (4) Forward op with RETURNING — capture the target's pre-image + actual
     //     written rows, AND the cascade children's pre-images (captured before the
@@ -791,19 +947,45 @@ fn guarded_body(
     //     statement_timeout overrun surfaces as ApplyError::Timeout here.
     let cascade_relations: Vec<String> =
         predicted.cascades.iter().map(|(r, _)| r.clone()).collect();
-    let forward = conn.apply_forward(kind, relation, &cascade_relations)?;
+    let forward = conn.apply_forward(kind, target, &cascade_relations)?;
+    if forward.target_identity != *target {
+        return Err(ApplyError::InvalidGrant(format!(
+            "apply adapter returned row identity {:?}, but catalog certification produced {:?}",
+            forward.target_identity, target
+        )));
+    }
+    for cascade in &cascade_relations {
+        if !forward.cascade_identities.contains_key(cascade) {
+            return Err(ApplyError::IrreversibleChange {
+                relation: cascade.clone(),
+                detail: "captured cascade has no catalog-derived row identity; revert will not \
+                         infer a key column"
+                    .to_string(),
+            });
+        }
+    }
+    let mut actual_exact_keys: Vec<PkTuple> =
+        forward.written.iter().map(|row| row.pk.clone()).collect();
+    actual_exact_keys.sort();
+    if actual_exact_keys != predicted.target_exact_keys {
+        return Err(ApplyError::ExactKeySetDrift {
+            relation: relation.to_string(),
+            expected: predicted.target_exact_keys.clone(),
+            actual: actual_exact_keys,
+        });
+    }
 
+    // (5) Exact target-key reconciliation. The grant payload has already been
+    //     re-hashed against its signed checksum; now require the live write to
+    //     return precisely that typed set.
+    //
     // (6) SYMMETRIC full-effect reconciliation (`pg_stat_xact_*` tuple deltas).
     //     Read the per-relation in-txn tuple deltas — the SAME measure the dry-run
     //     made — and reconcile against the prediction. This is the data-loss
     //     mechanism: it sees rows a trigger wrote in another statement / table that
     //     `RETURNING` can NEVER report.
     let deltas = conn.xact_tuple_deltas()?;
-    reconcile_full_effect(predicted, relation, kind, &deltas)?;
-
-    // (5) ABSOLUTE CAP enforcement (EPIC #91 PR-B — the new magnitude anchor). The
-    //     dropped exact-PK-set checksum was the only absolute pin on an approved
-    //     write; this is its replacement. We bound the live write's absolute
+    // (6) ABSOLUTE CAP enforcement. We bound the live write's absolute
     //     magnitude against the human-approved cap, computed from the SAME measures
     //     the reconciliation/dry-run use so the cap is enforced on the real footprint:
     //       - ROWS: the summed `pg_stat_xact_*` tuple deltas across the FULL footprint
@@ -837,14 +1019,18 @@ fn guarded_body(
         });
     }
 
+    // (7) Reconcile every relation and operation channel only after applying the
+    //     absolute ceilings above. Either ordering is fail-closed; checking the cap
+    //     first preserves a distinct operator-facing magnitude failure.
+    reconcile_full_effect(predicted, &deltas)?;
+
     // (8) Full reversible pre-image capture check (fail-closed). The typed-inverse
     //     must hold a pre-image for EVERY destructively-changed row across ALL
     //     relations the apply ACTUALLY touched (`deltas`) — not just the direct
-    //     `predicted.cascades` children. This is the structural "0 catastrophic
-    //     data-loss FN by construction" guard: a relation that lost rows but whose
+    //     `predicted.cascades` children. A relation that lost rows but whose
     //     pre-image is not captured cannot be reverted, so we ABORT rather than
     //     commit an unrevertable change (#48 multi-level-cascade fail-closed).
-    assert_reversible_preimage_coverage(relation, &deltas, &forward)?;
+    assert_reversible_preimage_coverage(kind, relation, &deltas, &forward)?;
 
     // (8b) COLUMN coverage (S5 #75). The row guard above proves every changed ROW
     //      has a pre-image, but NOT that the pre-image covers every changed COLUMN.
@@ -854,7 +1040,7 @@ fn guarded_body(
     //      written columns (the conn declares them; with none declared we enforce the
     //      non-empty-pre-image floor). Defense-in-depth: even if the dry-run column
     //      gate were bypassed, the apply aborts here BEFORE commit (no mutation).
-    assert_written_column_coverage(kind, relation, &forward)?;
+    assert_written_column_coverage(kind, relation, target, &forward)?;
 
     Ok(forward)
 }
@@ -882,6 +1068,7 @@ fn guarded_body(
 fn assert_written_column_coverage(
     kind: WriteKind,
     relation: &str,
+    target: &RowIdentity,
     forward: &ForwardResult,
 ) -> Result<(), ApplyError> {
     if kind != WriteKind::Update {
@@ -893,7 +1080,7 @@ fn assert_written_column_coverage(
         .written_columns
         .iter()
         .map(|c| c.as_str())
-        .filter(|c| *c != "id")
+        .filter(|c| *c != target.key_column())
         .collect();
 
     for row in &forward.written {
@@ -901,8 +1088,25 @@ fn assert_written_column_coverage(
             .before_image
             .iter()
             .map(|(c, _)| c.as_str())
-            .filter(|c| *c != "id")
+            .filter(|c| *c != target.key_column())
             .collect();
+        let postimage: BTreeSet<&str> = row
+            .after_image
+            .iter()
+            .map(|(column, _)| column.as_str())
+            .collect();
+        let full_preimage: BTreeSet<&str> = row
+            .before_image
+            .iter()
+            .map(|(column, _)| column.as_str())
+            .collect();
+        if postimage != full_preimage || postimage.is_empty() {
+            return Err(ApplyError::UncapturedColumn {
+                relation: relation.to_string(),
+                pk: format!("{:?}", row.pk.values()),
+                missing: vec!["<complete UPDATE post-image CAS guard>".to_string()],
+            });
+        }
 
         if required.is_empty() {
             // Floor: with no declared written-column set, a pre-image that carries
@@ -968,6 +1172,7 @@ fn assert_written_column_coverage(
 /// N-level pre-image *capture* (so such cascades can be applied + reverted rather
 /// than refused) stays deferred under #48.)
 fn assert_reversible_preimage_coverage(
+    kind: WriteKind,
     target: &str,
     deltas: &[RelationChange],
     forward: &ForwardResult,
@@ -988,6 +1193,26 @@ fn assert_reversible_preimage_coverage(
                 .map(|v| v.len() as u64)
                 .unwrap_or(0)
         };
+
+        // The target mutation count must be represented one-for-one by captured
+        // RETURNING rows. This is independent of exact-set reconciliation and
+        // prevents any adapter/parser bug from committing an UPDATE/DELETE with
+        // an empty or partial inverse.
+        if is_target {
+            let changed = match kind {
+                WriteKind::Update => change.upd,
+                WriteKind::Delete => change.del,
+            };
+            if captured != changed {
+                return Err(ApplyError::IrreversibleChange {
+                    relation: change.relation.clone(),
+                    detail: format!(
+                        "target {kind:?} changed {changed} row(s) but RETURNING captured \
+                         {captured} pre-image(s); refusing an incomplete inverse"
+                    ),
+                });
+            }
+        }
 
         // The `del` channel always needs a re-insert pre-image to be reversible.
         if change.del > 0 && captured < change.del {
@@ -1033,39 +1258,14 @@ fn assert_reversible_preimage_coverage(
 ///   out-of-predicate `DELETE`, or the separate-table `mirror` wipe — both
 ///   invisible to `RETURNING`).
 /// - ANY predicted relation whose actual change **on any op channel exceeds** the
-///   prediction for that channel → [`ApplyError::RelationOverWrite`]. This catches
-///   an out-of-predicate write to the target table on a NON-primary channel (an
-///   AFTER trigger `DELETE`-ing a target row outside the predicate), cascade drift
-///   on a child, AND the **op-type substitution** (a relation predicted to only
-///   `ins` that the apply `del`s/`upd`s instead trips the `del`/`upd` channel even
-///   though the *total* is unchanged — a silent irreversible destructive write).
-///
-/// # EPIC #91 PR-B relaxation: the target's PRIMARY channel is governed by the cap
-///
-/// The former exact-PK-set checksum pinned the target's row *set* (and so its exact
-/// row count) — which let this guard demand strict per-channel **equality** on the
-/// target's own primary write channel (`upd` for an UPDATE, `del` for a DELETE).
-/// With the checksum dropped, the target's **primary channel** is now governed by
-/// the **absolute cap** instead: a self-determined predicate (e.g. `id % 2 = 0`)
-/// can legitimately match more rows at apply than at dry-run (concurrent inserts),
-/// and the cap — not exact prediction-equality — bounds how far it may grow. So we
-/// **exempt the target's primary channel** from the over-write check here (the cap
-/// catches an overage); every OTHER channel on the target, and ALL channels on
-/// every non-target relation, stay strict. This keeps the destructive directions
-/// (out-of-predicate target deletes, op-substitution, cascade over-deletes) caught
-/// while letting the cap own the target's primary magnitude.
+///   prediction for that channel → [`ApplyError::RelationOverWrite`]. No target
+///   channel is exempt: exact-set approval means concurrent additions are drift,
+///   not approved headroom. This also catches cascade amplification and operation
+///   substitution where totals happen to remain equal.
 fn reconcile_full_effect(
     predicted: &PredictedBlastRadius,
-    target: &str,
-    kind: WriteKind,
     deltas: &[RelationChange],
 ) -> Result<(), ApplyError> {
-    // The target's PRIMARY write channel — the one the cap governs, exempt from the
-    // strict per-channel over-write check below.
-    let primary_channel = match kind {
-        WriteKind::Update => "upd",
-        WriteKind::Delete => "del",
-    };
     let in_radius = predicted.relations();
     for change in deltas {
         if change.total() == 0 {
@@ -1086,18 +1286,14 @@ fn reconcile_full_effect(
             .copied()
             .unwrap_or_default();
         let a = change.as_op_counts();
-        let is_target = change.relation == target;
         // Compare each op channel INDEPENDENTLY. The first channel that exceeds its
-        // prediction aborts — EXCEPT the target's own primary channel, which the cap
-        // (not exact prediction-equality) bounds (EPIC #91 PR-B). Every other channel
-        // stays strict so an out-of-predicate target write on a NON-primary channel,
-        // an op-substitution, or a cascade over-delete still aborts.
-        let exempt = |ch: &str| is_target && ch == primary_channel;
-        let channel = if a.ins > p.ins && !exempt("ins") {
+        // prediction aborts. Exact-set approval removes the old target-primary
+        // relaxation; the cap remains an independent absolute ceiling.
+        let channel = if a.ins > p.ins {
             Some("ins")
-        } else if a.upd > p.upd && !exempt("upd") {
+        } else if a.upd > p.upd {
             Some("upd")
-        } else if a.del > p.del && !exempt("del") {
+        } else if a.del > p.del {
             Some("del")
         } else {
             None
@@ -1118,13 +1314,14 @@ fn reconcile_full_effect(
     Ok(())
 }
 
-/// Build the typed-inverse (§10.3) from the captured pre-image rows, covering the
-/// **target AND every cascade relation** so the revert (#37) fully restores.
+/// Build a typed inverse from the captured pre-image rows. The served v0.1 path
+/// supplies only the target relation; multi-relation/cascade representation is a
+/// lower-level compatibility and test surface.
 ///
 /// `UPDATE` → [`InverseKind::PreimageUpsert`] on the target. `DELETE` →
-/// [`InverseKind::Insert`], re-inserting the target rows and **every
-/// cascade-destroyed child row**; `fk_order` lists parents before children so the
-/// revert re-inserts in FK order. The per-relation child pre-images are carried in
+/// [`InverseKind::Insert`], re-inserting captured rows; `fk_order` lists parents
+/// before children when a lower-level multi-relation plan is provided. Child
+/// pre-images are carried in
 /// [`InversePlan::rows`] (target + cascades), each row stamped with its relation
 /// via the `__relation` synthetic column so the revert can route it.
 fn build_inverse(
@@ -1137,15 +1334,22 @@ fn build_inverse(
         WriteKind::Update => InverseKind::for_update(),
         WriteKind::Delete => InverseKind::for_delete(),
     };
-    let mut b = InversePlanBuilder::new(relation, inverse_kind);
+    let mut b = InversePlanBuilder::new(relation, inverse_kind)
+        .row_identity(relation, forward.target_identity.clone());
     // Target rows first.
     for row in &forward.written {
-        b = b.push_row(InverseRow::new(row.pk.clone(), row.before_image.clone()));
+        b = b.push_row(
+            InverseRow::new(row.pk.clone(), row.before_image.clone())
+                .with_after_image(row.after_image.clone()),
+        );
     }
     // Then every cascade child's pre-image (DELETE only). FK order = parent first,
     // children after, matching the order the revert re-inserts.
     let mut fk_order = vec![relation.to_string()];
     for (cascade_rel, _) in &predicted.cascades {
+        if let Some(identity) = forward.cascade_identities.get(cascade_rel) {
+            b = b.row_identity(cascade_rel, identity.clone());
+        }
         if let Some(rows) = forward.cascade_preimages.get(cascade_rel) {
             for row in rows {
                 let mut image = row.before_image.clone();
@@ -1195,6 +1399,13 @@ mod tests {
         use pgb_core::blast_radius::Affected;
         let mut pk_set_checksum = std::collections::BTreeMap::new();
         pk_set_checksum.insert(rel.to_string(), checksum_of(rel, ids).as_prefixed());
+        let mut exact_pk_set_by_table = std::collections::BTreeMap::new();
+        exact_pk_set_by_table.insert(
+            rel.to_string(),
+            ids.iter()
+                .map(|id| PkTuple::single(PkValue::Int(*id)))
+                .collect(),
+        );
         let mut by_table = std::collections::BTreeMap::new();
         by_table.insert(rel.to_string(), ids.len() as u64);
         // The measured full footprint: by default just the target changed exactly
@@ -1208,10 +1419,12 @@ mod tests {
             proposal_id: proposal_id.to_string(),
             clone_lsn: "0/0".into(),
             staleness_lsn_bytes: 0,
+            target_identity: None,
             affected: Affected {
                 by_table,
                 cascade_by_table: std::collections::BTreeMap::new(),
                 pk_set_checksum,
+                exact_pk_set_by_table,
                 effect_by_table,
                 total_rows: ids.len() as u64,
             },
@@ -1236,12 +1449,16 @@ mod tests {
     /// written column — the S5 #75 column-coverage guard.
     fn captured_with_cols(ids: &[i64], cols: &[&str]) -> Vec<CapturedRow> {
         ids.iter()
-            .map(|&id| CapturedRow {
-                pk: PkTuple::single(PkValue::Int(id)),
-                before_image: cols
+            .map(|&id| {
+                let before_image = cols
                     .iter()
                     .map(|c| ((*c).to_string(), PkValue::Text("x".into())))
-                    .collect(),
+                    .collect::<Vec<_>>();
+                CapturedRow {
+                    pk: PkTuple::single(PkValue::Int(id)),
+                    after_image: before_image.clone(),
+                    before_image,
+                }
             })
             .collect()
     }
@@ -1285,6 +1502,7 @@ mod tests {
         committed: bool,
         rolled_back: bool,
         forward_ran: bool,
+        last_kind: Option<WriteKind>,
     }
 
     #[derive(Clone)]
@@ -1317,13 +1535,22 @@ mod tests {
         fn xact_wal_bytes(&mut self) -> Result<u64, ApplyError> {
             Ok(self.inner().wal_bytes)
         }
-        fn apply_forward(
+        fn certified_target(
             &mut self,
             _kind: WriteKind,
-            _relation: &str,
+            relation: &str,
+        ) -> Result<RowIdentity, ApplyError> {
+            let (schema, table) = relation.split_once('.').unwrap_or(("public", relation));
+            Ok(RowIdentity::new(schema, table, "id"))
+        }
+        fn apply_forward(
+            &mut self,
+            kind: WriteKind,
+            target: &RowIdentity,
             cascade_relations: &[String],
         ) -> Result<ForwardResult, ApplyError> {
             self.inner().forward_ran = true;
+            self.inner().last_kind = Some(kind);
             if let Some(t) = self.inner().timeout_at_forward {
                 return Err(ApplyError::Timeout { timeout_ms: t });
             }
@@ -1338,6 +1565,7 @@ mod tests {
                 None => captured(&ids),
             };
             let mut cascade_preimages = BTreeMap::new();
+            let mut cascade_identities = BTreeMap::new();
             for rel in cascade_relations {
                 let cids = self
                     .inner()
@@ -1346,10 +1574,14 @@ mod tests {
                     .cloned()
                     .unwrap_or_default();
                 cascade_preimages.insert(rel.clone(), captured(&cids));
+                let (schema, table) = rel.split_once('.').unwrap_or(("public", rel));
+                cascade_identities.insert(rel.clone(), RowIdentity::new(schema, table, "id"));
             }
             Ok(ForwardResult {
+                target_identity: target.clone(),
                 written,
                 cascade_preimages,
+                cascade_identities,
                 written_columns,
             })
         }
@@ -1357,14 +1589,18 @@ mod tests {
             if let Some(d) = self.inner().tuple_deltas.clone() {
                 return Ok(d);
             }
-            // Default: the target changed exactly the rows it wrote (so the happy
-            // path reconciles), as an UPDATE (upd) — counts are what matters.
+            // Default: the target changed exactly the rows it wrote, using the
+            // same operation class the forward call received.
             let n = self.inner().written_ids.len() as u64;
+            let (upd, del) = match self.inner().last_kind.unwrap_or(WriteKind::Update) {
+                WriteKind::Update => (n, 0),
+                WriteKind::Delete => (0, n),
+            };
             Ok(vec![RelationChange {
                 relation: REL.to_string(),
                 ins: 0,
-                upd: n,
-                del: 0,
+                upd,
+                del,
             }])
         }
         fn commit(&mut self) -> Result<(), ApplyError> {
@@ -1383,6 +1619,18 @@ mod tests {
     /// reconciliation / reversibility / refusal guards, not the cap). The cap tests
     /// pass a tight cap explicitly.
     const BIG_CAP: WriteCap = WriteCap::new(u64::MAX, u64::MAX);
+
+    struct RejectRecovery;
+
+    impl RecoveryJournal for RejectRecovery {
+        fn persist_before_commit(
+            &mut self,
+            _proposal_id: &str,
+            _inverse: &InversePlan,
+        ) -> Result<(), ApplyError> {
+            Err(ApplyError::Recovery("store unavailable".into()))
+        }
+    }
 
     // ---- statement_timeout sizing -----------------------------------------
 
@@ -1425,6 +1673,7 @@ mod tests {
         assert_eq!(applied.inverse.kind, InverseKind::PreimageUpsert);
         assert_eq!(applied.inverse.rows.len(), 5);
         assert_eq!(applied.inverse.relation, REL);
+        assert_eq!(applied.inverse.row_identities[REL].key_column(), "id");
         // FK order for a single relation is just [relation].
         assert_eq!(applied.inverse.fk_order, vec![REL.to_string()]);
         // PITR disabled → the typed-inverse is the documented undo (§1).
@@ -1438,10 +1687,97 @@ mod tests {
     }
 
     #[test]
+    fn recovery_persistence_failure_rolls_back_before_commit() {
+        let mut conn = MockConn::new(REL, &[2, 4]);
+        let probe = conn.clone();
+        let grant = grant_for("p-recovery-fail", REL, &[2, 4], 7);
+        let mut recovery = RejectRecovery;
+        let error = guarded_apply_with_recovery(
+            "p-recovery-fail",
+            WriteKind::Update,
+            REL,
+            &grant,
+            BIG_CAP,
+            PitrConfig::disabled(),
+            &mut conn,
+            &mut recovery,
+            &NoopBarrier::new(),
+            &MockClock::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, ApplyError::Recovery(_)), "{error:?}");
+        let state = probe.inner();
+        assert!(state.rolled_back);
+        assert!(!state.committed);
+    }
+
+    #[test]
+    fn same_count_different_exact_keys_aborts_before_commit() {
+        let mut conn = MockConn::new(REL, &[2, 4]);
+        conn.inner().written_ids = vec![2, 6];
+        let probe = conn.clone();
+        let grant = grant_for("p-exact-drift", REL, &[2, 4], 7);
+        let error = guarded_apply(
+            "p-exact-drift",
+            WriteKind::Update,
+            REL,
+            &grant,
+            BIG_CAP,
+            PitrConfig::disabled(),
+            &mut conn,
+            &NoopBarrier::new(),
+            &MockClock::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, ApplyError::ExactKeySetDrift { .. }));
+        let state = probe.inner();
+        assert!(state.rolled_back);
+        assert!(!state.committed);
+    }
+
+    #[test]
+    fn tampered_exact_key_disclosure_must_match_signed_checksum_before_txn() {
+        let mut conn = MockConn::new(REL, &[2, 6]);
+        let probe = conn.clone();
+        let mut grant = grant_for("p-tampered-exact-set", REL, &[2, 4], 7);
+        grant.affected.exact_pk_set_by_table.insert(
+            REL.to_string(),
+            vec![
+                PkTuple::single(PkValue::Int(2)),
+                PkTuple::single(PkValue::Int(6)),
+            ],
+        );
+
+        let error = guarded_apply(
+            "p-tampered-exact-set",
+            WriteKind::Update,
+            REL,
+            &grant,
+            BIG_CAP,
+            PitrConfig::disabled(),
+            &mut conn,
+            &NoopBarrier::new(),
+            &MockClock::new(),
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, ApplyError::InvalidGrant(_)), "{error:?}");
+        let state = probe.inner();
+        assert_eq!(state.began_with_timeout, None);
+        assert!(!state.rolled_back);
+        assert!(!state.committed);
+    }
+
+    #[test]
     fn pitr_enabled_creates_restore_point_fence_before_apply() {
         let mut conn = MockConn::new(REL, &[1, 2, 3]);
         let probe = conn.clone();
-        let grant = grant_for("p-pitr", REL, &[1, 2, 3], 1_000);
+        let mut grant = grant_for("p-pitr", REL, &[1, 2, 3], 1_000);
+        grant
+            .affected
+            .effect_by_table
+            .insert(REL.to_string(), OpCounts::new(0, 0, 3));
+        grant.inverse_kind = InverseKind::Insert;
         let applied = guarded_apply(
             "p-pitr",
             WriteKind::Delete,
@@ -1480,15 +1816,14 @@ mod tests {
     #[test]
     fn cap_exceeded_on_rows_aborts_no_mutation() {
         // THE CAP FIRES: the human approved a cap of 5 rows matching the dry-run's
-        // 5-row prediction, but by apply time concurrent inserts swelled the
-        // predicate's row set so the LIVE write changed 7. The in-txn
+        // 5-row prediction, but an apply-time amplifying effect made the txn
+        // change 7 rows while target RETURNING stayed on the exact five keys. The in-txn
         // `pg_stat_xact_*` row total (7) > cap (5) → CapExceeded ABORT, no mutation.
         // This is the absolute-magnitude pin the dropped checksum left behind: the
         // dry-run footprint fits the cap (so the pre-check passes), but the live write
         // grew past it.
         let mut conn = MockConn::new(REL, &[2, 4, 6, 8, 10]);
-        // The forward op + reconciliation see 7 changed rows (more than approved).
-        conn.inner().written_ids = vec![2, 4, 6, 8, 10, 12, 14];
+        // The exact target keys still match; the full tuple footprint grows to 7.
         conn.inner().tuple_deltas = Some(vec![RelationChange {
             relation: REL.to_string(),
             ins: 0,

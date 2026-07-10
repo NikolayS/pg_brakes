@@ -1,13 +1,13 @@
 //! The **live** warden watchdog wiring (SPEC §3 layer 2, §4, §10.9).
 //!
-//! The gating *logic* (targeting, slot/WAL alarms, the authenticated breaker)
+//! The decision logic (targeting, slot/WAL alarms, the local breaker model)
 //! lives in [`crate::poller`] / [`crate::breaker`] and is fully DB-free and
 //! unit-tested on a [`MockClock`](pgb_core::MockClock). This module is the thin
 //! mortar that makes the shipped binary an actual running, **audited** watchdog:
 //!
-//! 1. [`PgActivitySource`] / [`PgKiller`] — the production
+//! 1. [`PgActivitySource`] / [`PgKiller`] — the deployed
 //!    [`ActivitySource`](crate::ActivitySource) / [`Killer`](crate::Killer) seams
-//!    over a real PG18 admin connection (`pg_stat_activity` /
+//!    over a PostgreSQL admin connection (`pg_stat_activity` /
 //!    `pg_replication_slots` / `pg_terminate_backend`).
 //! 2. [`audit_entries_for`] — the **pure** mapping from one auditable
 //!    [`TickOutcome`](crate::TickOutcome) to the
@@ -15,8 +15,9 @@
 //!    no clock — so the record shape is unit-tested without a database.
 //! 3. [`run_loop`] — drives a [`WardenLoop`](crate::WardenLoop) over the live
 //!    seams on a [`SystemClock`](pgb_core::SystemClock) cadence (poll 1–5s per
-//!    SPEC §4), appending every enforcement action to the **same** `_meta` audit
-//!    chain the rest of the system writes (via [`pgb_audit::Sink`]).
+//!    SPEC §4), attempting to append resulting action records to the same `_meta`
+//!    audit chain (via [`pgb_audit::Sink`]). A sink failure is fatal to the loop
+//!    but cannot undo a termination that already occurred.
 //!
 //! Keeping the audit-record *construction* pure (and tested) is deliberate: the
 //! deterministic, safety-relevant decisions stay covered by DB-free tests; only
@@ -25,7 +26,7 @@
 
 use pgb_audit::{Decision, NewEntry, Principal as AuditPrincipal, Sink};
 use pgb_core::Clock;
-use pgb_policy::{DsnTarget, TargetResolutionError, TargetResolver};
+use pgb_policy::{DsnTarget, Posture, TargetResolutionError, TargetResolver};
 
 use crate::poller::{ActivitySource, Killer, TickOutcome, WardenLoop};
 use crate::thresholds::{ThresholdError, WardenThresholds};
@@ -66,10 +67,12 @@ pub const WARDEN_AUDIT_ROLE: &str = "pgb_agent";
 
 /// The audit `reason_code` for an agent-tagged runaway terminated by the warden.
 pub const REASON_WARDEN_TERMINATE: &str = "WARDEN_TERMINATE";
-/// The audit `reason_code` for the authenticated circuit breaker tripping.
+/// The audit `reason_code` for the local circuit-breaker model tripping.
 pub const REASON_BREAKER_TRIP: &str = "BREAKER_TRIP";
 /// The audit `reason_code` for a replication-slot WAL alarm.
 pub const REASON_SLOT_ALARM: &str = "SLOT_ALARM";
+/// The audit `reason_code` for a fatal observation or termination failure.
+pub const REASON_WARDEN_FAILURE: &str = "WARDEN_FAILURE";
 
 /// Build the audit records for one warden [`TickOutcome`] (the **pure** core).
 ///
@@ -77,7 +80,7 @@ pub const REASON_SLOT_ALARM: &str = "SLOT_ALARM";
 /// deterministic across runs and machines:
 ///   1. one `WARDEN_TERMINATE` per terminated agent-tagged pid (the runaways);
 ///   2. one `SLOT_ALARM` per replication slot over the WAL ceiling;
-///   3. one `BREAKER_TRIP` if the authenticated breaker opened this tick.
+///   3. one `BREAKER_TRIP` if the local breaker model opened this tick.
 ///
 /// A tick with no action produces no records (the warden does not spam the chain
 /// with no-ops). Spared shared sessions are *not* recorded as actions — the
@@ -117,7 +120,7 @@ pub fn audit_entries_for(outcome: &TickOutcome, session_id: &str) -> Vec<NewEntr
             session_id,
             "circuit breaker OPEN".to_string(),
             REASON_BREAKER_TRIP,
-            Some("warden authenticated circuit breaker tripped/open".to_string()),
+            Some("warden local circuit-breaker state tripped/open".to_string()),
         ));
     }
 
@@ -163,9 +166,8 @@ pub fn action_count(outcome: &TickOutcome) -> usize {
 /// the deterministic logic stays in the (DB-free, unit-tested) [`WardenLoop`].
 ///
 /// Returns the [`TickOutcome`] (for the runbook / tests) or the **first** audit
-/// append error — a failed audit append is fatal to the guarantee that every
-/// enforcement action leaves tamper-evident evidence, so it is surfaced, never
-/// swallowed.
+/// append error. A failed append is surfaced and stops the loop; an action that
+/// already occurred may lack its corresponding chain record.
 pub fn tick_and_audit<S, K>(
     loop_: &mut WardenLoop<S, K>,
     sink: &mut dyn Sink,
@@ -176,12 +178,41 @@ where
     S: ActivitySource,
     K: Killer,
 {
-    let outcome = loop_.tick(clock);
     let ts = clock.now_unix_millis();
-    for entry in audit_entries_for(&outcome, session_id) {
-        sink.append(entry, ts).map_err(|e| e.to_string())?;
+    match loop_.tick(clock) {
+        Ok(outcome) => {
+            for entry in audit_entries_for(&outcome, session_id) {
+                sink.append(entry, ts).map_err(|e| e.to_string())?;
+            }
+            Ok(outcome)
+        }
+        Err(failure) => {
+            // Emit before attempting the audit Adapter: if the audit database
+            // is also unavailable or slow, the process log still states the
+            // fail-closed condition unambiguously.
+            eprintln!("pgb-warden: fail-closed tick failure: {}", failure.message);
+            // Audit only the strict subset of actions confirmed before the
+            // failure, then append an explicit fatal marker. In particular, the
+            // pid whose pg_terminate_backend call failed is never represented as
+            // terminated.
+            let mut entries = audit_entries_for(&failure.confirmed_outcome, session_id);
+            entries.push(warden_entry(
+                session_id,
+                "warden tick failed closed".to_string(),
+                REASON_WARDEN_FAILURE,
+                Some(failure.message.clone()),
+            ));
+            for entry in entries {
+                if let Err(audit_error) = sink.append(entry, ts) {
+                    return Err(format!(
+                        "{}; additionally failed to append authoritative failure evidence: {}",
+                        failure.message, audit_error
+                    ));
+                }
+            }
+            Err(failure.message)
+        }
     }
-    Ok(outcome)
 }
 
 /// Resolved connection settings for the live warden binary (the env-derived
@@ -189,12 +220,16 @@ where
 /// (otherwise DB-only) binary's *configuration* logic is unit-tested.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WardenSettings {
-    /// Host of the watched primary (and the `_meta` DB) — **never** 5432.
+    /// Host of the database endpoint whose agent sessions are watched.
     pub host: String,
-    /// Port of the watched primary.
+    /// Port of the watched database endpoint.
     pub port: String,
     /// The database the warden polls (`pg_stat_activity` / slots).
     pub backend_db: String,
+    /// Host of the independent `_meta` audit target.
+    pub audit_host: String,
+    /// Port of the independent `_meta` audit target.
+    pub audit_port: String,
     /// The `_meta` database holding the audit chain.
     pub audit_db: String,
     /// The admin role the warden polls + terminates as.
@@ -208,13 +243,16 @@ pub struct WardenSettings {
 }
 
 impl WardenSettings {
-    /// Resolve settings from the BYO `policy.yaml` `primary:` target + an
-    /// environment reader (`getenv("KEY") -> Option`), with the §0.5 precedence
-    /// **env override > policy.yaml `primary:` target > FAIL-CLOSED**.
+    /// Legacy compatibility resolver retained for focused configuration tests.
+    /// It accepts the old `PGB_BACKEND_{HOST,PORT,DB}` override family and a
+    /// `primary` target. The running binary does **not** call this method; it uses
+    /// [`resolve_for_posture`](Self::resolve_for_posture), which pins non-Development
+    /// postures to their policy-selected target and recognizes only explicitly
+    /// opted-in Development `PGB_WARDEN_*` overrides.
     ///
     /// Taking the policy target + the env reader as plain arguments (no process
     /// env, no DB) keeps this **pure + unit-testable** so the binary's
-    /// configuration logic is covered:
+    /// legacy configuration behavior remains covered:
     ///   * `host`/`port` resolve through the shared [`TargetResolver`] — there is
     ///     **NO** throwaway-cluster default (no hardcoded `54321`): with neither
     ///     an env override nor a policy `primary:` target the warden refuses to
@@ -231,6 +269,65 @@ impl WardenSettings {
         policy_primary: Option<&DsnTarget>,
         getenv: impl Fn(&str) -> Option<String>,
     ) -> Result<WardenSettings, String> {
+        Self::resolve_for_targets(policy_primary, None, true, getenv)
+    }
+
+    /// Resolve the observed target under the posture's target-override policy.
+    ///
+    /// Production Read and Experimental Write are pinned to the target selected
+    /// by `policy.yaml`; any `PGB_WARDEN_HOST`, `PGB_WARDEN_PORT`, or
+    /// `PGB_WARDEN_DB` variable is a hard configuration error. Development may
+    /// use those overrides only with the explicit
+    /// `PGB_DEV_ALLOW_WARDEN_TARGET_OVERRIDE=true` opt-in.
+    pub fn resolve_for_posture(
+        observed_target: Option<&DsnTarget>,
+        audit_target: Option<&DsnTarget>,
+        posture: Posture,
+        getenv: impl Fn(&str) -> Option<String>,
+    ) -> Result<WardenSettings, String> {
+        const OVERRIDE_KEYS: [&str; 3] = ["PGB_WARDEN_HOST", "PGB_WARDEN_PORT", "PGB_WARDEN_DB"];
+        let configured_overrides: Vec<&str> = OVERRIDE_KEYS
+            .into_iter()
+            .filter(|key| getenv(key).is_some())
+            .collect();
+        let development_opt_in = getenv("PGB_DEV_ALLOW_WARDEN_TARGET_OVERRIDE")
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+
+        match posture {
+            Posture::Development => {
+                if !configured_overrides.is_empty() && !development_opt_in {
+                    return Err(format!(
+                        "Development warden target override(s) {} require explicit \
+                         PGB_DEV_ALLOW_WARDEN_TARGET_OVERRIDE=true (fail-closed)",
+                        configured_overrides.join(", ")
+                    ));
+                }
+            }
+            Posture::ProductionRead | Posture::ExperimentalWrite => {
+                if !configured_overrides.is_empty() {
+                    return Err(format!(
+                        "{:?} pins the warden to the posture-selected policy target; \
+                         refusing endpoint override(s) {} (fail-closed)",
+                        posture,
+                        configured_overrides.join(", ")
+                    ));
+                }
+            }
+        }
+
+        Self::resolve_for_targets(observed_target, audit_target, false, getenv)
+    }
+
+    /// Resolve an explicit observed endpoint and independent audit target. The
+    /// production binary uses this so Production Read watches the replica where
+    /// proxy sessions actually live and writes the canonical configured `_meta`
+    /// chain instead of synthesizing it on the observed host.
+    pub fn resolve_for_targets(
+        observed_target: Option<&DsnTarget>,
+        audit_target: Option<&DsnTarget>,
+        legacy_backend_overrides: bool,
+        getenv: impl Fn(&str) -> Option<String>,
+    ) -> Result<WardenSettings, String> {
         let or = |key: &str, default: &str| getenv(key).unwrap_or_else(|| default.to_string());
         let required = |key: &str| {
             getenv(key).ok_or_else(|| {
@@ -245,29 +342,42 @@ impl WardenSettings {
         // The warden's poll/admin role is NOT the connect role on the target, so the
         // resolver's role fallback is unused here (admin_role is resolved separately);
         // `default_role` is set to the conventional admin `postgres` for completeness.
+        let (host_key, port_key, db_key) = if legacy_backend_overrides {
+            ("PGB_BACKEND_HOST", "PGB_BACKEND_PORT", "PGB_BACKEND_DB")
+        } else {
+            ("PGB_WARDEN_HOST", "PGB_WARDEN_PORT", "PGB_WARDEN_DB")
+        };
         let target = TargetResolver {
-            policy_target: policy_primary,
-            host_override: getenv("PGB_BACKEND_HOST"),
-            port_override: getenv("PGB_BACKEND_PORT"),
-            db_override: getenv("PGB_BACKEND_DB"),
+            policy_target: observed_target,
+            host_override: getenv(host_key),
+            port_override: getenv(port_key),
+            db_override: getenv(db_key),
             role_override: None,
             default_database: "postgres",
             default_role: "postgres",
-            host_env_key: "PGB_BACKEND_HOST",
-            port_env_key: "PGB_BACKEND_PORT",
-            policy_hint: "policy.yaml `primary:` (the BYO primary target the warden watches, \
-                          SPEC §0.5)",
+            host_env_key: host_key,
+            port_env_key: port_key,
+            policy_hint: "the posture-selected database endpoint the warden watches",
         }
         .resolve()
         .map_err(|e: TargetResolutionError| e.to_string())?;
+        let audit = audit_target.cloned().unwrap_or_else(|| DsnTarget {
+            host: target.host.clone(),
+            port: target.port,
+            database: or("PGB_AUDIT_DB", "postgres"),
+            role: or("PGB_AUDIT_WRITER_ROLE", "pgb_audit_writer"),
+            secret_ref: None,
+        });
         Ok(WardenSettings {
             host: target.host,
             port: target.port.to_string(),
             backend_db: target.database,
-            audit_db: or("PGB_AUDIT_DB", "postgres"),
+            audit_host: audit.host,
+            audit_port: audit.port.to_string(),
+            audit_db: audit.database,
             admin_role: or("PGB_WARDEN_ADMIN_ROLE", "postgres"),
             admin_password: required("PGB_WARDEN_ADMIN_PASSWORD")?,
-            writer_role: or("PGB_AUDIT_WRITER_ROLE", "pgb_audit_writer"),
+            writer_role: audit.role,
             writer_password: required("PGB_AUDIT_WRITER_PASSWORD")?,
         })
     }
@@ -290,8 +400,8 @@ impl WardenSettings {
     /// write audit" (SPEC §3/§4/§10.9).
     pub fn writer_dsn(&self) -> String {
         kv_dsn(
-            &self.host,
-            &self.port,
+            &self.audit_host,
+            &self.audit_port,
             &self.audit_db,
             &self.writer_role,
             &self.writer_password,
@@ -299,9 +409,9 @@ impl WardenSettings {
     }
 }
 
-/// Build a keyword/value DSN for a role on a given database (no TLS keyword —
-/// the dev/local-stack clusters use loopback `NoTls`; production injects TLS via
-/// the connection string from the secret store).
+/// Build a keyword/value DSN for a role on a given database. The shared
+/// PostgreSQL connector promotes an omitted sslmode to verified TLS. A local
+/// Development process may explicitly append `sslmode=disable` at startup.
 pub fn kv_dsn(host: &str, port: &str, db: &str, user: &str, password: &str) -> String {
     format!("host={host} port={port} dbname={db} user={user} password={password}")
 }
@@ -319,6 +429,78 @@ pub fn format_tick_log(outcome: &TickOutcome) -> String {
     )
 }
 
+/// Atomically publish the PID of a warden that completed one successful tick.
+///
+/// The destination must not already exist. The marker is written and synced in
+/// the same directory before an atomic hard-link publishes it, so a launcher
+/// can never mistake an empty or partially written file for readiness.
+pub fn publish_ready_file(path: &std::path::Path, pid: u32) -> Result<(), String> {
+    use std::io::Write as _;
+
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err(format!(
+            "readiness marker `{}` already exists (refusing stale or replaced evidence)",
+            path.display()
+        ));
+    }
+    let parent = path.parent().ok_or_else(|| {
+        format!(
+            "readiness marker `{}` has no parent directory",
+            path.display()
+        )
+    })?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("readiness marker `{}` has no file name", path.display()))?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("system clock cannot create readiness nonce: {e}"))?
+        .as_nanos();
+    let temporary = parent.join(format!(
+        ".{}.{}.{nonce}.tmp",
+        file_name.to_string_lossy(),
+        pid
+    ));
+
+    let publish = || -> Result<(), String> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary).map_err(|e| {
+            format!(
+                "cannot create readiness staging file `{}`: {e}",
+                temporary.display()
+            )
+        })?;
+        writeln!(file, "{pid}").map_err(|e| {
+            format!(
+                "cannot write readiness staging file `{}`: {e}",
+                temporary.display()
+            )
+        })?;
+        file.sync_all().map_err(|e| {
+            format!(
+                "cannot sync readiness staging file `{}`: {e}",
+                temporary.display()
+            )
+        })?;
+        std::fs::hard_link(&temporary, path).map_err(|e| {
+            format!(
+                "cannot atomically publish readiness marker `{}`: {e}",
+                path.display()
+            )
+        })?;
+        Ok(())
+    }();
+
+    let _ = std::fs::remove_file(&temporary);
+    publish
+}
+
 /// Drive the live watchdog loop forever on a `SystemClock` cadence (SPEC §4 poll
 /// 1–5s). Each iteration runs [`tick_and_audit`] then sleeps `poll_interval`.
 ///
@@ -329,8 +511,8 @@ pub fn format_tick_log(outcome: &TickOutcome) -> String {
 /// The cadence is read from the injected [`Clock`] only for the audit timestamp;
 /// the sleep duration comes from the validated [`WardenThresholds`].
 pub fn run_loop<S, K>(
-    mut loop_: WardenLoop<S, K>,
-    mut sink: Box<dyn Sink>,
+    loop_: WardenLoop<S, K>,
+    sink: Box<dyn Sink>,
     thresholds: &WardenThresholds,
     clock: &dyn Clock,
     session_id: &str,
@@ -339,9 +521,37 @@ where
     S: ActivitySource,
     K: Killer,
 {
+    run_loop_with_ready(loop_, sink, thresholds, clock, session_id, || Ok(()))
+}
+
+/// Drive the live watchdog and publish readiness immediately after the first
+/// fully successful observed-and-audited tick.
+///
+/// The callback is never invoked after an observation, termination, or audit
+/// failure. A callback failure is itself fatal, so a launcher can require this
+/// signal rather than treating a live PID as proof that the watchdog works.
+pub fn run_loop_with_ready<S, K, F>(
+    mut loop_: WardenLoop<S, K>,
+    mut sink: Box<dyn Sink>,
+    thresholds: &WardenThresholds,
+    clock: &dyn Clock,
+    session_id: &str,
+    signal_ready: F,
+) -> Result<std::convert::Infallible, String>
+where
+    S: ActivitySource,
+    K: Killer,
+    F: FnOnce() -> Result<(), String>,
+{
     let interval = std::time::Duration::from_millis(thresholds.poll_interval_millis);
+    let mut signal_ready = Some(signal_ready);
     loop {
         let outcome = tick_and_audit(&mut loop_, sink.as_mut(), clock, session_id)?;
+        if let Some(signal) = signal_ready.take() {
+            signal().map_err(|e| {
+                format!("warden readiness publication failed after its first successful tick: {e}")
+            })?;
+        }
         if action_count(&outcome) > 0 {
             eprintln!("{}", format_tick_log(&outcome));
         }
@@ -352,144 +562,25 @@ where
 #[cfg(feature = "pg")]
 pub use pg::{PgActivitySource, PgKiller};
 
-/// The live PG18-backed seams. Behind the default-on `pg` feature so the pure
-/// logic + audit-record construction build/test without a `postgres` client.
+/// The `application_name` carried by the warden's own admin connections.
 #[cfg(feature = "pg")]
-mod pg {
-    use postgres::{Client, NoTls};
+const WARDEN_ADMIN_APP_NAME: &str = "pgb_warden_admin";
 
-    use crate::model::{Backend, Observation, ReplicationSlot};
-    use crate::poller::{ActivitySource, Killer};
-
-    /// The `application_name` the warden's own admin connections carry so the
-    /// source can exclude them and never target itself.
-    pub(super) const WARDEN_ADMIN_APP_NAME: &str = "pgb_warden_admin";
-
-    /// Reads `pg_stat_activity` + `pg_replication_slots` from a live cluster
-    /// (the production [`ActivitySource`]). Connects as an admin role with a
-    /// distinct `application_name` so the warden never observes/kills itself.
-    pub struct PgActivitySource {
-        admin: Client,
-    }
-
-    impl PgActivitySource {
-        /// Open the admin connection used to poll the cluster. The DSN should
-        /// carry `application_name=pgb_warden_admin` (the source filters it out);
-        /// [`connect`](Self::connect) appends it if absent.
-        pub fn connect(dsn: &str) -> Result<Self, String> {
-            let dsn = with_warden_admin_app_name(dsn);
-            Ok(PgActivitySource {
-                admin: Client::connect(&dsn, NoTls).map_err(|e| e.to_string())?,
-            })
-        }
-    }
-
-    impl ActivitySource for PgActivitySource {
-        fn observe(&mut self) -> Observation {
-            // Exclude our own admin connections (by app_name) and the warden's
-            // backend pid so the warden never targets itself.
-            let backend_rows = self
-                .admin
-                .query(
-                    "SELECT pid,
-                            coalesce(usename, '') AS usename,
-                            coalesce(application_name, '') AS application_name,
-                            coalesce(state, '') AS state,
-                            coalesce(
-                              (extract(epoch FROM (now() - query_start)) * 1000)::bigint, 0
-                            ) AS runtime_ms,
-                            coalesce(query, '') AS query
-                       FROM pg_stat_activity
-                      WHERE pid <> pg_backend_pid()
-                        AND backend_type = 'client backend'
-                        AND application_name <> $1",
-                    &[&WARDEN_ADMIN_APP_NAME],
-                )
-                .unwrap_or_default();
-            let backends = backend_rows
-                .iter()
-                .map(|r| {
-                    let runtime_ms: i64 = r.get("runtime_ms");
-                    Backend {
-                        pid: r.get("pid"),
-                        usename: r.get("usename"),
-                        application_name: r.get("application_name"),
-                        state: r.get("state"),
-                        query_runtime_millis: runtime_ms.max(0) as u64,
-                        query: r.get("query"),
-                    }
-                })
-                .collect();
-
-            let slot_rows = self
-                .admin
-                .query(
-                    "SELECT slot_name,
-                            slot_type,
-                            coalesce(active, false) AS active,
-                            coalesce(
-                              pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn), 0
-                            )::bigint AS retained
-                       FROM pg_replication_slots",
-                    &[],
-                )
-                .unwrap_or_default();
-            let slots = slot_rows
-                .iter()
-                .map(|r| {
-                    let retained: i64 = r.get("retained");
-                    ReplicationSlot {
-                        slot_name: r.get("slot_name"),
-                        slot_type: r.get("slot_type"),
-                        active: r.get("active"),
-                        retained_wal_bytes: retained.max(0) as u64,
-                    }
-                })
-                .collect();
-
-            Observation {
-                backends,
-                slots,
-                replication_lag_bytes: 0,
-            }
-        }
-    }
-
-    /// Terminates a backend via `pg_terminate_backend` on a live cluster (the
-    /// production [`Killer`]). The caller has already proven the pid is
-    /// agent-tagged (the targeting invariant lives in the pure `assess`).
-    pub struct PgKiller {
-        admin: Client,
-    }
-
-    impl PgKiller {
-        /// Open the admin connection used to terminate backends.
-        pub fn connect(dsn: &str) -> Result<Self, String> {
-            let dsn = with_warden_admin_app_name(dsn);
-            Ok(PgKiller {
-                admin: Client::connect(&dsn, NoTls).map_err(|e| e.to_string())?,
-            })
-        }
-    }
-
-    impl Killer for PgKiller {
-        fn terminate(&mut self, pid: i32) {
-            // pg_terminate_backend returns bool; ignore the (rare) race where the
-            // backend already exited.
-            let _ = self.admin.query("SELECT pg_terminate_backend($1)", &[&pid]);
-        }
-    }
-
-    /// Ensure the DSN carries the warden admin `application_name` so the source
-    /// can exclude the warden's own connections.
-    pub(super) fn with_warden_admin_app_name(dsn: &str) -> String {
-        if dsn.contains("application_name=") {
-            dsn.to_string()
-        } else {
-            format!("{dsn} application_name={WARDEN_ADMIN_APP_NAME}")
-        }
+/// Add the warden admin tag unless the caller already selected an application
+/// name. Kept outside the live adapter so this pure DSN rule stays covered.
+#[cfg(feature = "pg")]
+fn with_warden_admin_app_name(dsn: &str) -> String {
+    if dsn.contains("application_name=") {
+        dsn.to_string()
+    } else {
+        format!("{dsn} application_name={WARDEN_ADMIN_APP_NAME}")
     }
 }
+
+/// Live PostgreSQL observation and termination adapters. The module is kept in
+/// its own file so DB-free coverage can exclude this exact real-Postgres seam.
+#[cfg(feature = "pg")]
+mod pg;
 
 #[cfg(test)]
 mod tests {
@@ -654,13 +745,15 @@ mod tests {
 
         struct OneShot(Option<Observation>);
         impl ActivitySource for OneShot {
-            fn observe(&mut self) -> Observation {
-                self.0.take().unwrap_or_default()
+            fn observe(&mut self) -> Result<Observation, String> {
+                Ok(self.0.take().unwrap_or_default())
             }
         }
         struct NoopKiller;
         impl Killer for NoopKiller {
-            fn terminate(&mut self, _pid: i32) {}
+            fn terminate(&mut self, _pid: i32) -> Result<(), String> {
+                Ok(())
+            }
         }
 
         let obs = Observation {
@@ -710,6 +803,207 @@ mod tests {
             ]
         );
         verify_chain(&chain).expect("the warden's audit chain must verify");
+    }
+
+    #[test]
+    fn failed_kill_emits_failure_evidence_but_no_false_termination_record() {
+        use crate::model::{AGENT_ROLE, Backend, Observation, PROXY_APP_NAME};
+
+        struct OneShot(Option<Observation>);
+        impl ActivitySource for OneShot {
+            fn observe(&mut self) -> Result<Observation, String> {
+                Ok(self.0.take().unwrap_or_default())
+            }
+        }
+        struct FalseKiller;
+        impl Killer for FalseKiller {
+            fn terminate(&mut self, _pid: i32) -> Result<(), String> {
+                Err("PostgreSQL returned false".to_string())
+            }
+        }
+
+        let observation = Observation {
+            backends: vec![Backend {
+                pid: 101,
+                usename: AGENT_ROLE.to_string(),
+                application_name: PROXY_APP_NAME.to_string(),
+                state: "active".to_string(),
+                query_runtime_millis: 120_000,
+                query: "SELECT pg_sleep(9999)".to_string(),
+            }],
+            ..Default::default()
+        };
+        let mut loop_ = WardenLoop::new(
+            OneShot(Some(observation)),
+            FalseKiller,
+            WardenThresholds::default(),
+        );
+        let clock = MockClock::starting_at(1_700_000_000_000);
+        let mut sink = InMemorySink::new();
+
+        let error = tick_and_audit(&mut loop_, &mut sink, &clock, "warden-failure")
+            .expect_err("an unconfirmed termination must fail the tick");
+        assert!(error.contains("could not confirm"));
+        let chain = sink.chain().records();
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].payload.reason_code, REASON_WARDEN_FAILURE);
+        assert!(
+            chain
+                .iter()
+                .all(|record| record.payload.reason_code != REASON_WARDEN_TERMINATE),
+            "an unconfirmed kill must never become termination evidence"
+        );
+    }
+
+    #[test]
+    fn observation_failure_is_explicitly_audited_and_returned() {
+        struct BrokenSource;
+        impl ActivitySource for BrokenSource {
+            fn observe(&mut self) -> Result<crate::Observation, String> {
+                Err("replica replay-lag query timed out".to_string())
+            }
+        }
+        struct UnusedKiller;
+        impl Killer for UnusedKiller {
+            fn terminate(&mut self, _pid: i32) -> Result<(), String> {
+                panic!("killer must not run after observation failure")
+            }
+        }
+
+        let mut loop_ = WardenLoop::new(BrokenSource, UnusedKiller, WardenThresholds::default());
+        let clock = MockClock::starting_at(1_700_000_000_000);
+        let mut sink = InMemorySink::new();
+        let error = tick_and_audit(&mut loop_, &mut sink, &clock, "warden-failure")
+            .expect_err("observation uncertainty must fail closed");
+
+        assert!(error.contains("replay-lag query timed out"));
+        let chain = sink.chain().records();
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].payload.reason_code, REASON_WARDEN_FAILURE);
+        assert!(
+            chain[0]
+                .payload
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("observation failed"))
+        );
+    }
+
+    #[test]
+    fn readiness_callback_runs_only_after_a_successful_tick() {
+        use std::collections::VecDeque;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SequenceSource(VecDeque<Result<crate::Observation, String>>);
+        impl ActivitySource for SequenceSource {
+            fn observe(&mut self) -> Result<crate::Observation, String> {
+                self.0
+                    .pop_front()
+                    .unwrap_or_else(|| Err("script exhausted".to_string()))
+            }
+        }
+        struct UnusedKiller;
+        impl Killer for UnusedKiller {
+            fn terminate(&mut self, _pid: i32) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let signaled = Arc::new(AtomicBool::new(false));
+        let signaled_by_callback = Arc::clone(&signaled);
+        let thresholds = WardenThresholds {
+            poll_interval_millis: 0,
+            ..WardenThresholds::default()
+        };
+        let loop_ = WardenLoop::new(
+            SequenceSource(VecDeque::from([
+                Ok(crate::Observation::default()),
+                Err("stop after readiness".to_string()),
+            ])),
+            UnusedKiller,
+            thresholds.clone(),
+        );
+        let clock = MockClock::new();
+
+        let error = run_loop_with_ready(
+            loop_,
+            Box::new(InMemorySink::new()),
+            &thresholds,
+            &clock,
+            "warden-ready",
+            move || {
+                signaled_by_callback.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(signaled.load(Ordering::SeqCst));
+        assert!(error.contains("stop after readiness"));
+    }
+
+    #[test]
+    fn readiness_callback_does_not_run_when_first_tick_fails() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct BrokenSource;
+        impl ActivitySource for BrokenSource {
+            fn observe(&mut self) -> Result<crate::Observation, String> {
+                Err("cannot observe replica".to_string())
+            }
+        }
+        struct UnusedKiller;
+        impl Killer for UnusedKiller {
+            fn terminate(&mut self, _pid: i32) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let signaled = Arc::new(AtomicBool::new(false));
+        let signaled_by_callback = Arc::clone(&signaled);
+        let thresholds = WardenThresholds::default();
+        let loop_ = WardenLoop::new(BrokenSource, UnusedKiller, thresholds.clone());
+        let clock = MockClock::new();
+
+        let error = run_loop_with_ready(
+            loop_,
+            Box::new(InMemorySink::new()),
+            &thresholds,
+            &clock,
+            "warden-not-ready",
+            move || {
+                signaled_by_callback.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(!signaled.load(Ordering::SeqCst));
+        assert!(error.contains("cannot observe replica"));
+    }
+
+    #[test]
+    fn readiness_file_is_complete_and_refuses_stale_replacement() {
+        let directory = std::env::temp_dir().join(format!(
+            "pgb-warden-ready-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let marker = directory.join("warden.ready");
+
+        publish_ready_file(&marker, 4242).unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "4242\n");
+        let error = publish_ready_file(&marker, 9999).unwrap_err();
+        assert!(error.contains("already exists"));
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "4242\n");
+
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     // ---- The binary's configuration logic (DB-free, so it stays covered) ----
@@ -812,6 +1106,119 @@ mod tests {
     }
 
     #[test]
+    fn observed_and_audit_targets_do_not_cross_wires() {
+        let observed = primary_target("replica.internal", 6432, "appdb");
+        let audit = DsnTarget {
+            host: "audit.internal".into(),
+            port: 7432,
+            database: "meta".into(),
+            role: "audit_writer".into(),
+            secret_ref: None,
+        };
+        let s = WardenSettings::resolve_for_targets(
+            Some(&observed),
+            Some(&audit),
+            false,
+            fake_env(&[
+                ("PGB_WARDEN_ADMIN_PASSWORD", "admin_pw"),
+                ("PGB_AUDIT_WRITER_PASSWORD", "writer_pw"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            s.observe_dsn(),
+            "host=replica.internal port=6432 dbname=appdb user=postgres password=admin_pw"
+        );
+        assert_eq!(
+            s.writer_dsn(),
+            "host=audit.internal port=7432 dbname=meta user=audit_writer password=writer_pw"
+        );
+    }
+
+    #[test]
+    fn production_read_refuses_warden_endpoint_overrides() {
+        let replica = primary_target("policy-replica.internal", 6432, "appdb");
+        let error = WardenSettings::resolve_for_posture(
+            Some(&replica),
+            None,
+            Posture::ProductionRead,
+            fake_env(&[
+                ("PGB_WARDEN_HOST", "attacker-selected.internal"),
+                ("PGB_WARDEN_ADMIN_PASSWORD", "admin_pw"),
+                ("PGB_AUDIT_WRITER_PASSWORD", "writer_pw"),
+            ]),
+        )
+        .unwrap_err();
+
+        assert!(error.contains("ProductionRead"), "{error}");
+        assert!(error.contains("PGB_WARDEN_HOST"), "{error}");
+        assert!(error.contains("policy target"), "{error}");
+    }
+
+    #[test]
+    fn experimental_write_also_refuses_warden_endpoint_overrides() {
+        let observed = primary_target("policy-target.internal", 6432, "appdb");
+        let error = WardenSettings::resolve_for_posture(
+            Some(&observed),
+            None,
+            Posture::ExperimentalWrite,
+            fake_env(&[
+                ("PGB_WARDEN_PORT", "9999"),
+                ("PGB_WARDEN_ADMIN_PASSWORD", "admin_pw"),
+                ("PGB_AUDIT_WRITER_PASSWORD", "writer_pw"),
+            ]),
+        )
+        .unwrap_err();
+
+        assert!(error.contains("ExperimentalWrite"), "{error}");
+        assert!(error.contains("PGB_WARDEN_PORT"), "{error}");
+    }
+
+    #[test]
+    fn development_override_requires_explicit_opt_in() {
+        let primary = primary_target("development-primary", 5432, "appdb");
+        let error = WardenSettings::resolve_for_posture(
+            Some(&primary),
+            None,
+            Posture::Development,
+            fake_env(&[
+                ("PGB_WARDEN_DB", "alternate"),
+                ("PGB_WARDEN_ADMIN_PASSWORD", "admin_pw"),
+                ("PGB_AUDIT_WRITER_PASSWORD", "writer_pw"),
+            ]),
+        )
+        .unwrap_err();
+
+        assert!(
+            error.contains("PGB_DEV_ALLOW_WARDEN_TARGET_OVERRIDE=true"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn development_override_is_applied_after_explicit_opt_in() {
+        let primary = primary_target("development-primary", 5432, "appdb");
+        let settings = WardenSettings::resolve_for_posture(
+            Some(&primary),
+            None,
+            Posture::Development,
+            fake_env(&[
+                ("PGB_DEV_ALLOW_WARDEN_TARGET_OVERRIDE", "true"),
+                ("PGB_WARDEN_HOST", "development-override"),
+                ("PGB_WARDEN_PORT", "6543"),
+                ("PGB_WARDEN_DB", "alternate"),
+                ("PGB_WARDEN_ADMIN_PASSWORD", "admin_pw"),
+                ("PGB_AUDIT_WRITER_PASSWORD", "writer_pw"),
+            ]),
+        )
+        .unwrap();
+
+        assert_eq!(settings.host, "development-override");
+        assert_eq!(settings.port, "6543");
+        assert_eq!(settings.backend_db, "alternate");
+    }
+
+    #[test]
     fn settings_resolve_fail_closed_on_missing_admin_secret() {
         // No `PGB_WARDEN_ADMIN_PASSWORD` → refuse (no empty-password fallback).
         let primary = primary_target("h", 6543, "db");
@@ -856,7 +1263,6 @@ mod tests {
     #[cfg(feature = "pg")]
     #[test]
     fn warden_admin_app_name_is_appended_when_absent_and_preserved_when_present() {
-        use super::pg::with_warden_admin_app_name;
         let dsn = "host=127.0.0.1 port=54321 user=postgres";
         assert_eq!(
             with_warden_admin_app_name(dsn),

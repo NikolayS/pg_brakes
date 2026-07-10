@@ -1,14 +1,13 @@
-//! KMS-backed signing of the audit chain head, **separated from the DB operator**
+//! Audit chain-head signing seam and local Development HMAC Adapter
 //! (SPEC §3, §4, §10.9; issue #54, S4).
 //!
-//! The external anchor is only as trustworthy as the key that signs it. SPEC
-//! §10.9 pins the property: the signing key is **KMS-backed, never on the DB
-//! host**, and the **audited (DB-operator) principal cannot sign** — otherwise an
-//! attacker who owns the database could forge a fresh anchor over their rewritten
-//! chain. This module models that seam.
+//! A production anchor would be only as trustworthy as its independently held
+//! signing key. This module models that future seam, but the shipped
+//! [`LocalKms`] reads symmetric HMAC material into the local process. It is not a
+//! production KMS or an independently administered custody boundary.
 //!
 //! # The seam
-//! - [`Kms`] — the production-facing trait: given the chain head (`head_hash`,
+//! - [`Kms`] — the future-facing trait: given the chain head (`head_hash`,
 //!   `seq`, `timestamp`), produce a [`HeadSignature`]; and verify one. A real KMS
 //!   (AWS KMS / GCP KMS / Vault transit) implements this with an asymmetric key
 //!   whose private half never leaves the HSM — the DB host only ever sees the
@@ -17,18 +16,21 @@
 //!   It is the only impl in the MVP; the trait exists so swapping a real KMS in
 //!   later does not touch the anchor logic.
 //!
-//! # Key separation — enforced at the type level
+//! # Development capability model
 //! [`LocalKms`] is a *capability*: holding one means you can sign. We make it
-//! **unforgeable by the audited principal** structurally:
+//! unavailable through selected Rust interfaces:
 //! - **no public constructor** takes raw key bytes — the only ways to obtain one
 //!   are [`LocalKms::from_secret_store`] / [`LocalKms::for_principal`], which read
-//!   the key from the [`crate::secret::SecretStore`] (the operator does not have
-//!   the store), and [`for_principal`](LocalKms::for_principal) **rejects the
-//!   [`OPERATOR_PRINCIPAL`]**;
+//!   the key from the [`crate::secret::SecretStore`], and
+//!   [`for_principal`](LocalKms::for_principal) rejects the string label
+//!   [`OPERATOR_PRINCIPAL`];
 //! - **no [`Default`]** — there is no "empty" signer to conjure;
 //! - **no `Serialize`/`Deserialize`** — the capability cannot be reconstructed
-//!   from attacker-controlled bytes (e.g. a forged config), and the key material
-//!   it wraps can never be serialized out.
+//!   through serde.
+//!
+//! These type properties are useful test discipline, not authentication of an
+//! OS/database principal and not production key separation. The running process
+//! receives the HMAC secret through configuration.
 //!
 //! Verification, by contrast, needs only the *public* side. In the HMAC dev impl
 //! the same `LocalKms` verifies (symmetric), but the [`Kms::verify_head`] method
@@ -42,19 +44,16 @@ use crate::secret::{SecretError, SecretStore};
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// The principal label of the **audited DB operator**. This is the role that
-/// owns/operates the database — exactly the principal that must NOT be able to
-/// obtain the signing capability (SPEC §10.9: "signing key ... never on the DB
-/// host"; "audited principal `REVOKE`d from writing audit"). It mirrors the
-/// `pgb_agent` audited role named in the audit records.
+/// Development label for the audited `pgb_agent` principal. The local Adapter
+/// compares this string; it does not authenticate an OS or database identity.
 pub const OPERATOR_PRINCIPAL: &str = "pgb_agent";
 
 /// Errors the KMS seam can surface. Never carries key material.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum KmsError {
     /// The signing capability was requested *as the audited DB-operator
-    /// principal*. Denied: the operator must never be able to sign an anchor
-    /// (SPEC §10.9). This is the runtime half of key separation.
+    /// principal label*. This is a local Interface guard, not production identity
+    /// attestation or key custody.
     #[error("audited/operator principal '{principal}' is denied the audit signing capability")]
     OperatorPrincipalDenied {
         /// The principal that was rejected.
@@ -119,13 +118,13 @@ pub trait Kms {
 ///
 /// It deliberately has **no** public byte constructor, **no** `Default`, and
 /// **no** `Serialize`/`Deserialize`: the only way to get one is to load the key
-/// from a [`SecretStore`] the audited operator does not hold (see the module
-/// docs). The wrapped key material never leaves this type.
+/// from a [`SecretStore`] (see the module docs). The wrapped key material is not
+/// exposed by this type, but the hosting process still receives the secret.
 ///
 /// `Clone` is derived: cloning a capability you *already legitimately hold* does
 /// not let an attacker forge a new one (there is still no path from raw bytes to
 /// a `LocalKms`), so it is safe and lets a verifier handle be embedded in the
-/// WORM anchor. The derived `Debug` is overridden below to redact the key.
+/// local anchor. The derived `Debug` is overridden below to redact the key.
 #[derive(Clone)]
 pub struct LocalKms {
     key_id: String,
@@ -137,9 +136,10 @@ pub struct LocalKms {
 impl LocalKms {
     /// Load the audit signing key from the secret store under `key_id`.
     ///
-    /// This is the *system* path (proxy/warden boot), which runs as the audit
-    /// **writer** identity, not the operator. For the explicit principal-checked
-    /// path use [`for_principal`](LocalKms::for_principal).
+    /// This is the unlabelled system path used by proxy/warden boot. It performs
+    /// no principal authentication; deployment credential/process isolation is
+    /// external. For the development label check use
+    /// [`for_principal`](LocalKms::for_principal).
     pub fn from_secret_store(store: &impl SecretStore, key_id: &str) -> Result<Self, KmsError> {
         let key = store.get(key_id)?;
         Ok(LocalKms {
@@ -151,10 +151,9 @@ impl LocalKms {
     /// Load the signing key **as `principal`**, rejecting the audited
     /// [`OPERATOR_PRINCIPAL`].
     ///
-    /// This is the runtime half of key separation: even with access to the
-    /// secret store, the audited DB-operator principal is denied the signing
-    /// capability ([`KmsError::OperatorPrincipalDenied`]). Any other principal
-    /// (the dedicated anchor signer identity) is allowed.
+    /// This rejects the audited principal *label* before loading the local
+    /// secret. Callers can still supply another string, so this is development
+    /// modeling rather than authenticated production key separation.
     pub fn for_principal(
         store: &impl SecretStore,
         key_id: &str,

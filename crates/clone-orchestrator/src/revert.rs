@@ -1,28 +1,29 @@
-//! The revert engine (SPEC §5, §10.3, §1 honest recovery) — the *other half* of
-//! the moat's reversibility: apply the captured **typed-inverse**
-//! ([`pgb_core::InversePlan`]) so a committed-but-slipped write is **auto-reverted
-//! with a verifiable diff** back to the golden prod state.
+//! Revert engine for applying a captured typed inverse
+//! ([`pgb_core::InversePlan`]) after a separate operator-authorized recovery
+//! decision. It restores captured table-row pre-images or reports failure; it is
+//! not automatic recovery or proof that the whole database/external world has
+//! returned to an earlier state.
 //!
-//! [`crate::apply::guarded_apply`] returns an [`InversePlan`]: the FK-ordered
-//! per-row pre-images of every changed row across the target **and every cascade
-//! relation**. [`revert`] re-applies that inverse:
+//! [`crate::apply::guarded_apply`] returns an [`InversePlan`] containing captured
+//! row pre-images. The served v0.1 envelope admits one ordinary table and refuses
+//! cascades/triggers; the lower-level plan can route multiple relations for tests
+//! and future envelopes. [`revert`] re-applies the inverse:
 //!
 //! - **`PREIMAGE_UPSERT`** (the inverse of an `UPDATE`) → for each captured row,
 //!   restore its pre-image columns `WHERE pk = …`. The forward op may have written
 //!   anything (even a BEFORE-trigger hijacked value); the inverse holds the ACTUAL
 //!   old tuple, so the upsert restores truth.
 //! - **`INSERT`** (the inverse of a `DELETE`) → re-insert every captured row,
-//!   **FK-ordered** (parents in `fk_order[0]` first, then each child relation), so
+//!   FK-ordered when a lower-level multi-relation plan is supplied, so
 //!   a re-inserted child never violates its foreign key to a not-yet-re-inserted
-//!   parent. This restores the target rows AND every cascade-destroyed child.
+//!   parent. Cascades are not admitted by the served v0.1 envelope.
 //!
 //! # The seam (mirrors [`crate::apply::ApplyConn`])
 //!
 //! The engine is DB-free: it owns the **FK ordering + the per-row routing**
 //! decisions (which relation each captured row belongs to); the connection owns
-//! the SQL. Production grows a tokio-backed [`RevertConn`]; the env-gated
-//! integration tests (`revert_it.rs`, `PG_BRAKES_IT=1`) implement it against real
-//! PostgreSQL 18; the unit tests here implement an in-memory one that records the
+//! the SQL. The shipped PostgreSQL Adapter is exercised by env-gated integration
+//! tests (`revert_it.rs`, `PG_BRAKES_IT=1`); unit tests use an in-memory Adapter that records the
 //! exact (relation, op, row) sequence so the FK ordering is asserted directly.
 //!
 //! # Honest gaps (SPEC §1 / §10.3 — documented + tested, NOT restored)
@@ -47,7 +48,7 @@
 use std::collections::BTreeMap;
 
 use pgb_core::inverse::ImageValue;
-use pgb_core::{InverseKind, InversePlan, NotRestored, PkTuple};
+use pgb_core::{InverseKind, InversePlan, NotRestored, PkTuple, RowIdentity};
 
 /// The synthetic column [`crate::apply::build_inverse`] stamps onto a cascade
 /// child's pre-image to record its owning `schema.table`. A pre-image WITHOUT this
@@ -94,6 +95,29 @@ pub enum RevertError {
     /// returning, so nothing partial is persisted.
     #[error("revert backend failed: {0}")]
     Backend(String),
+
+    /// PostgreSQL did not provide an unambiguous acknowledgement for the revert
+    /// `COMMIT`. The inverse may have committed; the caller must preserve
+    /// `REVERTING` and reconcile instead of labelling the revert failed.
+    #[error(
+        "REVERT COMMIT OUTCOME UNKNOWN: PostgreSQL did not unambiguously acknowledge COMMIT: {0}"
+    )]
+    CommitOutcomeUnknown(String),
+
+    /// A restore statement did not affect exactly the captured row count. This
+    /// commonly means an UPDATE target was deleted or replaced after apply. A
+    /// partial restore is never a successful recovery receipt.
+    #[error(
+        "revert cardinality mismatch on `{relation}`: inverse contains {expected} row(s), backend restored {actual}"
+    )]
+    CardinalityMismatch {
+        /// Relation being restored.
+        relation: String,
+        /// Captured inverse rows that must all be restored.
+        expected: u64,
+        /// Rows the backend actually restored.
+        actual: u64,
+    },
 }
 
 /// One row to restore, already routed to its relation: its PK tuple plus the full
@@ -105,6 +129,9 @@ pub struct RevertRow {
     pub pk: PkTuple,
     /// The real pre-image columns to restore (`__relation` stripped).
     pub before_image: Vec<(String, ImageValue)>,
+    /// Full expected current image from immediately after the forward UPDATE.
+    /// Used as a compare-and-swap predicate before restoring the pre-image.
+    pub after_image: Vec<(String, ImageValue)>,
 }
 
 /// The connection seam the revert engine drives (the revert analogue of
@@ -123,12 +150,20 @@ pub trait RevertConn {
     /// Restore `rows` of `relation` via `PREIMAGE_UPSERT` — for each row,
     /// `UPDATE relation SET <before_image> WHERE pk = …`. Returns the number of
     /// rows actually restored.
-    fn restore_update(&mut self, relation: &str, rows: &[RevertRow]) -> Result<u64, RevertError>;
+    fn restore_update(
+        &mut self,
+        identity: &RowIdentity,
+        rows: &[RevertRow],
+    ) -> Result<u64, RevertError>;
 
     /// Restore `rows` of `relation` via `INSERT` — re-insert each captured row.
     /// Called **FK-ordered** (parents before children) by the engine. Returns the
     /// number of rows re-inserted.
-    fn restore_insert(&mut self, relation: &str, rows: &[RevertRow]) -> Result<u64, RevertError>;
+    fn restore_insert(
+        &mut self,
+        identity: &RowIdentity,
+        rows: &[RevertRow],
+    ) -> Result<u64, RevertError>;
 
     /// Commit the revert txn (only on full success).
     fn commit(&mut self) -> Result<(), RevertError>;
@@ -189,12 +224,22 @@ pub fn revert(
     // Route every captured pre-image to its owning relation (target rows have no
     // __relation stamp → the inverse's target relation; cascade rows carry it).
     let routed = route_rows(inverse)?;
+    for relation in &inverse.fk_order {
+        if !inverse.row_identities.contains_key(relation) {
+            return Err(RevertError::MalformedInverse {
+                relation: relation.clone(),
+                detail: "missing catalog-derived row identity (revert will not infer `id`)"
+                    .to_string(),
+            });
+        }
+    }
 
     conn.begin()?;
     let outcome = revert_body(inverse, &routed, conn);
     match outcome {
         Ok(report) => {
-            conn.commit()?;
+            conn.commit()
+                .map_err(|error| RevertError::CommitOutcomeUnknown(error.to_string()))?;
             Ok(report)
         }
         Err(e) => {
@@ -219,15 +264,27 @@ fn revert_body(
 
     for relation in &inverse.fk_order {
         let rows = routed.get(relation).map(|v| v.as_slice()).unwrap_or(&[]);
+        let identity = inverse
+            .row_identities
+            .get(relation)
+            .expect("row identities were validated before the transaction opened");
         // A relation named in fk_order with zero captured rows is allowed only when
         // the forward op genuinely touched no rows there; but if the inverse has
         // rows for a relation NOT in fk_order, that is malformed (caught in
         // route_rows). Here an empty relation simply restores 0.
         let n = match inverse.kind {
-            InverseKind::PreimageUpsert => conn.restore_update(relation, rows)?,
-            InverseKind::Insert => conn.restore_insert(relation, rows)?,
+            InverseKind::PreimageUpsert => conn.restore_update(identity, rows)?,
+            InverseKind::Insert => conn.restore_insert(identity, rows)?,
             InverseKind::None => unreachable!("None is rejected before the txn opens"),
         };
+        let expected = rows.len() as u64;
+        if n != expected {
+            return Err(RevertError::CardinalityMismatch {
+                relation: relation.clone(),
+                expected,
+                actual: n,
+            });
+        }
         restored_by_relation.push((relation.clone(), n));
         total_restored = total_restored.saturating_add(n);
     }
@@ -291,6 +348,7 @@ fn route_rows(inverse: &InversePlan) -> Result<BTreeMap<String, Vec<RevertRow>>,
         routed.entry(relation).or_default().push(RevertRow {
             pk: row.pk.clone(),
             before_image,
+            after_image: row.after_image.clone(),
         });
     }
 
@@ -330,6 +388,8 @@ mod tests {
         restored_relations: std::collections::BTreeSet<String>,
         /// child -> parent FK edges to enforce (child insert needs parent first).
         fk_parent: BTreeMap<String, String>,
+        /// Optional backend bug/drift simulation: report this many restores.
+        restored_count_override: Option<u64>,
     }
 
     #[derive(Clone)]
@@ -351,6 +411,10 @@ mod tests {
         fn inner(&self) -> std::sync::MutexGuard<'_, MockRevertConnInner> {
             self.0.lock().unwrap()
         }
+        fn with_restored_count(self, count: u64) -> Self {
+            self.0.lock().unwrap().restored_count_override = Some(count);
+            self
+        }
         fn record(&self, op: &'static str, relation: &str, rows: &[RevertRow]) {
             let pk_ids = rows.iter().map(|r| r.pk.values().to_vec()).collect();
             self.inner().steps.push(Step {
@@ -368,21 +432,26 @@ mod tests {
         }
         fn restore_update(
             &mut self,
-            relation: &str,
+            identity: &RowIdentity,
             rows: &[RevertRow],
         ) -> Result<u64, RevertError> {
-            self.record("update", relation, rows);
-            Ok(rows.len() as u64)
+            let relation = format!("{}.{}", identity.schema(), identity.table());
+            self.record("update", &relation, rows);
+            Ok(self
+                .inner()
+                .restored_count_override
+                .unwrap_or(rows.len() as u64))
         }
         fn restore_insert(
             &mut self,
-            relation: &str,
+            identity: &RowIdentity,
             rows: &[RevertRow],
         ) -> Result<u64, RevertError> {
+            let relation = format!("{}.{}", identity.schema(), identity.table());
             // Model the real FK constraint: a child insert before its parent fails.
             // Each `self.inner()` lock is scoped to a single statement (std Mutex is
             // NOT re-entrant — a nested lock would deadlock).
-            let parent = self.inner().fk_parent.get(relation).cloned();
+            let parent = self.inner().fk_parent.get(&relation).cloned();
             if let Some(parent) = parent {
                 let parent_missing = !self.inner().restored_relations.contains(&parent);
                 if !rows.is_empty() && parent_missing {
@@ -392,9 +461,9 @@ mod tests {
                     )));
                 }
             }
-            self.record("insert", relation, rows);
+            self.record("insert", &relation, rows);
             if !rows.is_empty() {
-                self.inner().restored_relations.insert(relation.to_string());
+                self.inner().restored_relations.insert(relation);
             }
             Ok(rows.len() as u64)
         }
@@ -419,6 +488,20 @@ mod tests {
         )
     }
 
+    fn target_identity() -> RowIdentity {
+        RowIdentity::new("public", "accounts", "id")
+    }
+
+    fn child_identity() -> RowIdentity {
+        // The mock only records identity; composite restore SQL remains outside the
+        // current single-key production envelope.
+        RowIdentity::new("public", "entries", "account_id")
+    }
+
+    fn plan_builder(kind: InverseKind) -> InversePlanBuilder {
+        InversePlanBuilder::new(TARGET, kind).row_identity(TARGET, target_identity())
+    }
+
     /// A child pre-image stamped with its owning relation (as `build_inverse` does).
     fn child_row(account_id: i64, line_no: i64) -> InverseRow {
         InverseRow::new(
@@ -441,7 +524,7 @@ mod tests {
 
     #[test]
     fn preimage_upsert_restores_target_rows() {
-        let inverse = InversePlanBuilder::new(TARGET, InverseKind::for_update())
+        let inverse = plan_builder(InverseKind::for_update())
             .push_row(row(2, 2000))
             .push_row(row(4, 4000))
             .build();
@@ -464,6 +547,31 @@ mod tests {
         assert_eq!(p.steps[0].pk_ids.len(), 2);
     }
 
+    #[test]
+    fn partial_update_restore_rolls_back_and_never_reports_success() {
+        let inverse = plan_builder(InverseKind::for_update())
+            .push_row(row(2, 2000))
+            .push_row(row(4, 4000))
+            .build();
+        let mut conn = MockRevertConn::new().with_restored_count(1);
+        let probe = conn.clone();
+        let error = revert(&inverse, &mut conn).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                RevertError::CardinalityMismatch {
+                    expected: 2,
+                    actual: 1,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        let state = probe.inner();
+        assert!(state.rolled_back);
+        assert!(!state.committed);
+    }
+
     // ---- INSERT (DELETE inverse), FK ordered -------------------------------
 
     #[test]
@@ -471,7 +579,7 @@ mod tests {
         // The cascade DELETE inverse: 2 parents + their children, parent relation
         // first in fk_order. The mock enforces the FK (child before parent fails),
         // so a correct FK order is the only way this commits.
-        let inverse = InversePlanBuilder::new(TARGET, InverseKind::for_delete())
+        let inverse = plan_builder(InverseKind::for_delete())
             .push_row(row(2, 2000))
             .push_row(row(4, 4000))
             .push_row(child_row(2, 1))
@@ -479,6 +587,7 @@ mod tests {
             .push_row(child_row(4, 1))
             .push_row(child_row(4, 2))
             .fk_order(vec![TARGET.into(), CHILD.into()])
+            .row_identity(CHILD, child_identity())
             .build();
         let mut conn = MockRevertConn::new().with_fk(CHILD, TARGET);
         let probe = conn.clone();
@@ -507,11 +616,12 @@ mod tests {
     /// a half-restored cascade.
     #[test]
     fn insert_inverse_with_broken_fk_order_fails_and_rolls_back() {
-        let inverse = InversePlanBuilder::new(TARGET, InverseKind::for_delete())
+        let inverse = plan_builder(InverseKind::for_delete())
             .push_row(row(2, 2000))
             .push_row(child_row(2, 1))
             // BROKEN: children BEFORE parents.
             .fk_order(vec![CHILD.into(), TARGET.into()])
+            .row_identity(CHILD, child_identity())
             .build();
         let mut conn = MockRevertConn::new().with_fk(CHILD, TARGET);
         let probe = conn.clone();
@@ -531,6 +641,7 @@ mod tests {
             kind: InverseKind::None,
             rows: vec![],
             fk_order: vec![TARGET.into()],
+            row_identities: BTreeMap::from([(TARGET.into(), target_identity())]),
             not_restored: NotRestored::ALL.to_vec(),
         };
         let mut conn = MockRevertConn::new();
@@ -545,7 +656,7 @@ mod tests {
     fn row_stamped_with_relation_outside_fk_order_is_malformed() {
         // A cascade row stamped with a relation the inverse never declared in
         // fk_order cannot be FK-ordered → refuse (fail-closed), before any DB work.
-        let inverse = InversePlanBuilder::new(TARGET, InverseKind::for_delete())
+        let inverse = plan_builder(InverseKind::for_delete())
             .push_row(row(2, 2000))
             .push_row(InverseRow::new(
                 PkTuple::single(PkValue::Int(9)),
@@ -558,6 +669,7 @@ mod tests {
                 ],
             ))
             .fk_order(vec![TARGET.into(), CHILD.into()])
+            .row_identity(CHILD, child_identity())
             .build();
         let mut conn = MockRevertConn::new();
         let probe = conn.clone();

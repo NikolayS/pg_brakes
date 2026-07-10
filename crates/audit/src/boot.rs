@@ -1,11 +1,7 @@
-//! Boot wiring for the **one shared, persistent, anchored** `_meta` audit chain
-//! (SPEC §3/§4/§10.9; issue #64, S5).
+//! Boot wiring for the one shared, persistent `_meta` audit chain and its local
+//! Development Anchor (SPEC §3/§4/§10.9; issue #64, S5).
 //!
-//! S4 shipped the chain, the `_meta` [`PgSink`](crate::pg::PgSink), the external
-//! WORM anchor, and the KMS key-separation as *libraries*, but the proxy and the
-//! CLI each built their own ephemeral in-memory chain with an independent
-//! genesis, and nothing anchored the running chain. This module is the seam that
-//! S5's consumers (proxy + CLI) call to:
+//! This module is the seam that consumers call to:
 //!
 //! 1. construct **one** [`SharedSink`] over the Postgres `_meta`
 //!    [`PgSink`](crate::pg::PgSink) — the single canonical chain both consumers
@@ -14,45 +10,42 @@
 //!    ([`AuditBoot::maybe_anchor`]); and
 //! 3. perform the **fail-closed startup verification** ([`AuditBoot::startup_verify`]):
 //!    load the persisted chain, check it verifies within-chain, and check its
-//!    head matches the validly-signed WORM-anchored head — refusing to proceed
-//!    on any mismatch (a full-chain rewrite) or a tampered anchor.
+//!    head matches the signed head retained in the configured local anchor
+//!    file—refusing to proceed on any mismatch or malformed anchor.
 //!
-//! # Durable WORM, and verify-BEFORE-anchor (the cross-restart property)
-//! The external anchor only catches a full-chain rewrite **across a process
-//! restart** if two things hold:
+//! # Persistent local anchor and verify-before-anchor
+//! The shipped Adapter catches a full-chain rewrite across restart only if two
+//! things hold:
 //!
-//! - the anchored head is stored in a **durable** location that survives the
-//!   restart and the DB operator cannot rewrite — here the **file-backed**
-//!   [`WormAnchor::open_file`] stand-in (`PGB_ANCHOR_PATH`); and
-//! - on boot we **verify the persisted `_meta` chain against that durable
-//!   anchored head BEFORE re-anchoring**. If a fresh process re-anchored first,
+//! - the ordinary [`WormAnchor::open_file`] file (`PGB_ANCHOR_PATH`) survives the
+//!   restart without being edited or deleted; and
+//! - on boot we verify the persisted `_meta` chain against that prior anchored
+//!   head **before re-anchoring**. If a fresh process re-anchored first,
 //!   it would simply re-pin whatever head is now in `_meta` — including an
 //!   offline-forged head — and the verify would trivially pass against it. So the
 //!   correct boot sequence is [`AuditBoot::verify_then_anchor`]: verify against
-//!   the prior durable head first, refuse to start on a mismatch, and only
+//!   the prior retained head first, refuse to start on a mismatch, and only
 //!   anchor **forward** after a clean verify.
 //!
-//! A legitimate **first boot / genesis** (the durable WORM is empty — nothing was
+//! A legitimate first boot/genesis (the local anchor is empty—nothing was
 //! ever anchored) has nothing to verify against yet; [`AuditBoot::verify_then_anchor`]
-//! treats that as the baseline case and anchors the genesis head without opening a
-//! hole. From the second boot on, the persisted chain MUST match the durable head.
-//! The durable WORM's own integrity (object-lock / transparency-log retention the
-//! operator cannot rewrite) is the §10.9 trust anchor; the file stand-in models
-//! that retention but is not itself true WORM (see the production swap below).
+//! treats that as the baseline case and establishes an anchor. From the second
+//! boot on, the persisted chain must match the retained
+//! head—unless an operator deletes/replaces the file, which permits re-baselining.
+//! This is Development Anchor behavior, not production WORM/transparency retention.
 //!
-//! The KMS signer is loaded from a [`SecretStore`](crate::secret::SecretStore)
-//! the audited DB operator cannot reach (SPEC §10.9). It is retained so the
-//! verify can check a durable anchor's signature **after a restart**, when the
+//! The local HMAC signer is loaded from a [`SecretStore`](crate::secret::SecretStore)
+//! into the process. It is retained so verification can check an anchor's
+//! signature after restart, when the
 //! file-loaded [`WormAnchor`] carries no embedded verifier (the key never
-//! serializes to the file). Time is always read from a `core::Clock` passed in by
+//! serializes into the file). This is not production KMS key separation. Time is
+//! always read from a `core::Clock` passed in by
 //! the caller, so anchoring cadence is mockable and no wall clock is touched.
 //!
 //! This module is behind the `pg` feature (it needs the Postgres client).
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-
-use postgres::{Client, NoTls};
 
 use crate::WormAnchor;
 use crate::anchor::{
@@ -78,21 +71,21 @@ pub enum BootError {
     /// A sink read/append failed.
     #[error(transparent)]
     Sink(#[from] SinkError),
-    /// Publishing the anchor to the WORM sink failed (e.g. the file backing).
+    /// Publishing to the local anchor Adapter failed (e.g. the file backing).
     #[error("audit anchor publish failed: {0}")]
     Worm(#[from] crate::anchor::WormAnchorError),
     /// The persisted chain failed within-chain integrity (a mid-chain edit/delete).
     #[error("persisted _meta chain integrity broken: {0:?}")]
     ChainIntegrity(crate::chain::ChainBreak),
-    /// The chain's head does **not** match the WORM-anchored head — a full-chain
-    /// rewrite was detected at startup. **Refuse to start.**
+    /// The chain's head does not match the retained signed head. This detects a
+    /// rewrite only while the local anchor file itself remains trustworthy.
     #[error(
         "FAIL-CLOSED: _meta chain head does not match the anchored head \
-         (full-chain rewrite detected): anchored seq {anchored_seq}, anchored_head {anchored_head}, \
+         (chain/anchor divergence detected): anchored seq {anchored_seq}, anchored_head {anchored_head}, \
          actual_head {actual_head}"
     )]
     AnchorHeadMismatch {
-        /// The head the WORM anchor pins (the honest, signed one).
+        /// The signed head retained by the anchor Adapter.
         anchored_head: String,
         /// The head the persisted chain actually has now.
         actual_head: String,
@@ -105,11 +98,11 @@ pub enum BootError {
     Anchor(#[from] AnchorError),
 }
 
-/// Which role a booting binary plays over the **one shared, durable anchor**
+/// Which role a booting binary plays over the one shared Development Anchor
 /// (S5 #76, item 3).
 ///
-/// Proxy and applyd both boot over the SAME `_meta` chain and the SAME durable
-/// WORM anchor file + signing key. Exactly ONE of them must **own** the anchor
+/// Proxy and applyd both boot over the same `_meta` chain and local anchor file
+/// plus HMAC key. Exactly one of them must own the anchor
 /// (publish forward); the others must **verify-only** (still fail-closed on a
 /// tampered chain) but never anchor. Two uncoordinated anchorers over one chain
 /// is the bug this closes: each would pin a different head into the (now-shared)
@@ -125,9 +118,9 @@ pub enum AnchorRole {
     /// sequence ([`AuditBoot::verify_then_anchor`]) and the interval anchorer.
     Owner,
     /// This binary VERIFIES ONLY ([`AuditBoot::verify_only`]): it checks the
-    /// persisted chain against the owner's durable anchored head (fail-closed on a
-    /// mismatch) but NEVER anchors — so there is exactly one anchorer over the
-    /// shared chain.
+    /// persisted chain against the owner's retained local anchored head
+    /// (fail-closed on a mismatch) but NEVER anchors — so there is exactly one
+    /// anchorer over the shared chain.
     Verify,
 }
 
@@ -156,9 +149,9 @@ impl AnchorRole {
     }
 }
 
-/// The boot handle for the canonical, anchored `_meta` chain.
+/// The boot handle for the canonical `_meta` chain and Development Anchor.
 ///
-/// Holds the [`SharedSink`] both consumers append to, the WORM anchor, and the
+/// Holds the [`SharedSink`] both consumers append to, the local anchor, and the
 /// interval [`Anchorer`]. Construct it with [`connect`](AuditBoot::connect) (real
 /// `_meta`) or [`with_sink`](AuditBoot::with_sink) (any [`Sink`], for tests),
 /// then [`startup_verify`](AuditBoot::startup_verify) before serving traffic and
@@ -168,18 +161,17 @@ pub struct AuditBoot {
     worm: WormAnchor,
     anchorer: Anchorer,
     /// A verifier capability (the symmetric KMS handle) retained so the
-    /// fail-closed startup verify can check the durable anchor's signature even
-    /// after a restart — when a file-loaded [`WormAnchor`] carries no embedded
+    /// fail-closed startup verify can check the retained local anchor's signature even
+    /// after a restart—when a file-loaded [`WormAnchor`] carries no embedded
     /// verifier (the key never serializes to the file).
     verifier: LocalKms,
 }
 
 impl AuditBoot {
-    /// Build a boot handle over a `_meta` writer DSN with an **in-memory**
-    /// (non-durable) WORM anchor. The anchor does **not** survive a restart, so
-    /// this constructor cannot provide the cross-restart tamper-evidence
-    /// guarantee — production callers MUST use [`connect_with_anchor`](AuditBoot::connect_with_anchor)
-    /// with a durable `anchor_path`. Kept for unit/in-process use.
+    /// Build a boot handle over a `_meta` writer DSN with an in-memory
+    /// Development Anchor. It does not survive a restart. Kept for
+    /// unit/in-process use; no constructor in this module provides production
+    /// WORM retention.
     ///
     /// The DSN must authenticate as the **audit writer** role (never the audited
     /// agent — see `crates/audit/sql/10_audit_meta.sql`). `interval_millis` is the
@@ -191,7 +183,7 @@ impl AuditBoot {
     ) -> Result<Self, BootError> {
         let signer = LocalKms::from_secret_store(store, AUDIT_SIGNING_KEY_ID)?;
         let client =
-            Client::connect(writer_dsn, NoTls).map_err(|e| BootError::Connect(e.to_string()))?;
+            pgb_pg_client::connect(writer_dsn).map_err(|e| BootError::Connect(e.to_string()))?;
         Ok(Self::with_sink_and_worm(
             PgSink::new(client),
             signer,
@@ -200,15 +192,16 @@ impl AuditBoot {
         ))
     }
 
-    /// Build a boot handle over a `_meta` writer DSN with a **durable**,
-    /// file-backed WORM anchor at `anchor_path` ([`WormAnchor::open_file`]). The
-    /// anchored head **persists across restarts** — this is the constructor the
-    /// proxy/CLI use so an offline `_meta` full-chain rewrite is caught on the
-    /// *next* boot via [`verify_then_anchor`](AuditBoot::verify_then_anchor).
+    /// Build a boot handle over a `_meta` writer DSN with the ordinary local file
+    /// Development Anchor at `anchor_path` ([`WormAnchor::open_file`]). The
+    /// anchored head persists across restarts while that file is retained. This
+    /// is the constructor the proxy/CLI use so an offline `_meta` full-chain
+    /// rewrite is caught on the *next* boot via
+    /// [`verify_then_anchor`](AuditBoot::verify_then_anchor).
     ///
-    /// The file stand-in models object-lock / transparency-log retention the DB
-    /// operator cannot rewrite; it is **not** itself true WORM (the production
-    /// swap is documented on [`crate::anchor`]).
+    /// An operator can edit/delete the file and re-baseline on a later boot. It
+    /// is not object lock, a transparency log, independent custody, or production
+    /// key separation.
     pub fn connect_with_anchor(
         writer_dsn: &str,
         store: &impl SecretStore,
@@ -218,7 +211,7 @@ impl AuditBoot {
         let signer = LocalKms::from_secret_store(store, AUDIT_SIGNING_KEY_ID)?;
         let worm = WormAnchor::open_file(anchor_path)?;
         let client =
-            Client::connect(writer_dsn, NoTls).map_err(|e| BootError::Connect(e.to_string()))?;
+            pgb_pg_client::connect(writer_dsn).map_err(|e| BootError::Connect(e.to_string()))?;
         Ok(Self::with_sink_and_worm(
             PgSink::new(client),
             signer,
@@ -228,9 +221,9 @@ impl AuditBoot {
     }
 
     /// Build a boot handle over an arbitrary backing [`Sink`] with an in-memory
-    /// WORM anchor (e.g. an [`InMemorySink`](crate::sink::InMemorySink) in unit
-    /// tests). See [`with_sink_and_worm`](AuditBoot::with_sink_and_worm) to supply
-    /// a durable file-backed WORM (the cross-restart path).
+    /// Development Anchor (e.g. an [`InMemorySink`](crate::sink::InMemorySink) in
+    /// unit tests). See [`with_sink_and_worm`](AuditBoot::with_sink_and_worm) to
+    /// supply the persistent local-file test path.
     pub fn with_sink(
         sink: impl Sink + Send + 'static,
         signer: LocalKms,
@@ -240,8 +233,8 @@ impl AuditBoot {
     }
 
     /// Build a boot handle over an arbitrary backing [`Sink`] and an explicit
-    /// [`WormAnchor`] — pass a [`WormAnchor::open_file`] to exercise the durable,
-    /// cross-restart anchor path in tests. The sink is wrapped in a [`SharedSink`]
+    /// [`WormAnchor`]—pass a [`WormAnchor::open_file`] to exercise the persistent
+    /// cross-restart Development path in tests. The sink is wrapped in a [`SharedSink`]
     /// so every consumer clone shares the one chain. The `signer` is both the
     /// anchorer's signing key and the retained verifier used by the startup verify
     /// (so a file-loaded anchor with no embedded verifier can still be checked).
@@ -279,7 +272,7 @@ impl AuditBoot {
         Ok(self.sink.load_chain_mut()?)
     }
 
-    /// Run one interval tick: anchor the **current persisted head** to the WORM
+    /// Run one interval tick: write the current persisted head to the anchor
     /// sink iff an interval has elapsed (or this is the first tick). `now_monotonic_millis`
     /// comes from the caller's `core::Clock::monotonic_millis`.
     ///
@@ -296,24 +289,25 @@ impl AuditBoot {
     }
 
     /// The correct **fail-closed boot sequence** (SPEC §3/§10.9): verify the
-    /// persisted `_meta` chain against the **prior durable anchored head**, then
+    /// persisted `_meta` chain against the prior retained local anchor head, then
     /// — only on a clean verify — anchor the chain **forward**.
     ///
-    /// This ordering is the cross-restart tamper-evidence guarantee. Calling
+    /// This ordering provides cross-restart comparison while the local anchor
+    /// file remains trustworthy. Calling
     /// [`maybe_anchor`](AuditBoot::maybe_anchor) first would re-pin whatever head
     /// is currently in `_meta` (including an offline-forged head) and make the
     /// verify trivially pass — the hole this method closes. So:
     ///
-    /// 1. If the durable WORM already holds an anchor (a **prior boot** pinned the
-    ///    honest head), [`startup_verify`](AuditBoot::startup_verify) runs first:
+    /// 1. If the local file already holds an anchor from a prior boot,
+    ///    [`startup_verify`](AuditBoot::startup_verify) runs first:
     ///    the persisted chain must verify within-chain AND its head must match that
-    ///    durable head, or boot **refuses to start** ([`BootError::AnchorHeadMismatch`]).
-    /// 2. If the durable WORM is **empty** (legitimate first boot / genesis — nothing
-    ///    was ever anchored), there is nothing to verify against yet; we only check
+    ///    retained head, or boot refuses to start ([`BootError::AnchorHeadMismatch`]).
+    /// 2. If the local anchor is empty (legitimate first boot/genesis—or a file
+    ///    deleted out of band), there is nothing to verify against yet; we only check
     ///    within-chain integrity, then anchor the baseline. From the second boot on,
     ///    step 1 applies.
     /// 3. After a clean verify, [`maybe_anchor`](AuditBoot::maybe_anchor) pins the
-    ///    current head forward (durably).
+    ///    current head forward in the ordinary local file.
     ///
     /// `now_monotonic_millis` comes from the caller's `core::Clock::monotonic_millis`.
     pub fn verify_then_anchor(&mut self, now_monotonic_millis: u64) -> Result<(), BootError> {
@@ -322,14 +316,14 @@ impl AuditBoot {
         crate::chain::verify_chain(&records).map_err(BootError::ChainIntegrity)?;
 
         if self.worm.latest().is_some() {
-            // A prior boot pinned a durable head: VERIFY the persisted chain
+            // A prior boot left a local head: verify the persisted chain
             // against it BEFORE re-anchoring. A full-chain rewrite (re-linked so
             // the within-chain check is blind) changed the head ⇒ mismatch ⇒
             // refuse to start.
             self.assert_head_matches_durable_anchor(&records)?;
         }
-        // else: first boot / genesis — empty durable WORM, nothing to verify
-        // against yet. The durable WORM's own integrity is the §10.9 trust anchor.
+        // Else: first boot/genesis or deleted file—nothing to verify against.
+        // This is why the Development Anchor can be re-baselined.
 
         // Only AFTER a clean verify do we anchor the current head forward.
         self.anchorer
@@ -342,12 +336,12 @@ impl AuditBoot {
     /// there is exactly ONE anchorer (the owner). Fail-closed:
     ///
     /// 1. within-chain integrity must hold (catches a mid-chain edit/delete);
-    /// 2. IF the durable WORM already holds the owner's anchored head, the chain's
+    /// 2. If the local file already holds the owner's anchored head, the chain's
     ///    head MUST match it ([`BootError::AnchorHeadMismatch`] otherwise) — so a
     ///    verify-only binary booting over a tampered chain REFUSES, and crucially
     ///    cannot re-baseline it (it does not anchor);
-    /// 3. IF the durable WORM is still empty (the owner has not published the first
-    ///    baseline yet — a benign genesis race), there is nothing to verify
+    /// 3. If the local anchor is empty (the owner has not published the first
+    ///    baseline yet, or the file was removed), there is nothing to verify
     ///    against, so we pass on within-chain integrity alone WITHOUT anchoring. The
     ///    owner establishes the baseline; this binary will verify against it on its
     ///    next boot. (It never opens the re-baseline hole because it never anchors.)
@@ -377,27 +371,28 @@ impl AuditBoot {
     /// `_meta` chain and asserts:
     ///
     /// 1. it verifies within-chain (no mid-chain edit/delete), and
-    /// 2. its head matches the validly-signed **durable** WORM-anchored head.
+    /// 2. its head matches the signed head in the retained local anchor file.
     ///
     /// A full-chain rewrite (every record re-linked so step 1 passes) is caught
     /// at step 2 as [`BootError::AnchorHeadMismatch`]; a missing/forged anchor is
     /// a [`BootError::Anchor`]. Any error here means **refuse to start**.
     ///
     /// Use [`verify_then_anchor`](AuditBoot::verify_then_anchor) for the full boot
-    /// sequence — it verifies against the *prior* durable head before anchoring
+    /// sequence — it verifies against the *prior retained local* head before anchoring
     /// forward, which is what makes the rewrite detectable across a restart. This
     /// method alone fails closed if **no** anchor has been published yet (e.g. a
-    /// genuine first boot before any anchor) — call it only when a prior durable
+    /// genuine first boot before any anchor)—call it only when a prior retained
     /// anchor is expected.
     pub fn startup_verify(&mut self) -> Result<(), BootError> {
         let records = self.sink.load_chain_mut()?;
         // (1) Within-chain integrity.
         crate::chain::verify_chain(&records).map_err(BootError::ChainIntegrity)?;
-        // (2) Durable anchored-head match (catches a full-chain rewrite).
+        // (2) Retained local anchored-head match (catches a full-chain rewrite
+        // only while the anchor file itself remains trustworthy).
         self.assert_head_matches_durable_anchor(&records)
     }
 
-    /// Verify a record slice's head against the latest **durable** anchored head,
+    /// Verify a record slice's head against the latest retained local anchored head,
     /// using the retained verifier (so a file-loaded anchor with no embedded
     /// verifier still checks). A mismatch is [`BootError::AnchorHeadMismatch`]; a
     /// missing/forged anchor is [`BootError::Anchor`].
@@ -419,7 +414,7 @@ impl AuditBoot {
         }
     }
 
-    /// Borrow the WORM anchor (e.g. to inspect published entries in tests).
+    /// Borrow the local Development Anchor (historical type name).
     pub fn worm(&self) -> &WormAnchor {
         &self.worm
     }
@@ -497,9 +492,9 @@ mod tests {
         assert!(matches!(err, BootError::Anchor(_)), "got {err:?}");
     }
 
-    /// The honest boot sequence: `verify_then_anchor` over an empty durable WORM
-    /// (genesis first boot) anchors the baseline; a second `verify_then_anchor`
-    /// over the same handle verifies cleanly against the now-durable head.
+    /// The honest boot sequence over an empty Development Anchor establishes a
+    /// baseline; a second `verify_then_anchor` over the same handle verifies
+    /// cleanly against the retained head.
     #[test]
     fn verify_then_anchor_genesis_then_clean_restart() {
         let clock = MockClock::starting_at(0);
@@ -508,23 +503,24 @@ mod tests {
         a.append(entry("pgb_agent", "X", Decision::Reject, "rej"), 1)
             .unwrap();
 
-        // First boot / genesis: empty WORM ⇒ nothing to verify against ⇒ anchor.
+        // First boot/genesis: empty local anchor ⇒ no prior head to compare.
         boot.verify_then_anchor(clock.monotonic_millis())
             .expect("genesis boot anchors baseline");
         assert!(boot.worm().latest().is_some(), "baseline anchored");
 
-        // A later in-process boot tick re-verifies against the durable head and
+        // A later in-process boot tick re-verifies against the retained head and
         // (interval elapsed) re-anchors — still clean.
         clock.advance(1_000);
         boot.verify_then_anchor(clock.monotonic_millis())
-            .expect("clean restart verifies against the prior durable head");
+            .expect("clean restart verifies against the prior retained head");
     }
 
-    /// **The cross-restart hole, closed (DB-free):** boot1 anchors the honest head
-    /// to a DURABLE (file-backed) WORM. A fresh boot2 over the SAME WORM file but a
+    /// Cross-restart test (DB-free): boot1 writes the honest head to a persistent
+    /// local Development Anchor. A fresh boot2 over the same retained file but a
     /// `_meta` chain that was offline-rewritten into a consistent-but-different
     /// chain must REFUSE via `verify_then_anchor` — verify-BEFORE-anchor catches the
-    /// forged head against the prior durable anchor.
+    /// forged head against the prior retained anchor. Deleting/replacing the file
+    /// remains an admitted re-baselining path.
     #[test]
     fn verify_then_anchor_refuses_forged_chain_across_durable_restart() {
         let dir = std::env::temp_dir();
@@ -537,7 +533,7 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&path);
 
-        // --- boot1: honest chain, anchored to the DURABLE file WORM. ---
+        // --- boot1: honest chain, anchored to the persistent local file. ---
         {
             let clock = MockClock::starting_at(0);
             let mut honest = InMemorySink::new();
@@ -583,7 +579,7 @@ mod tests {
         // The forged chain is internally consistent (within-chain verify passes).
         crate::chain::verify_chain(&forged.load_chain().unwrap()).unwrap();
 
-        // --- boot2 (the REAL restart path): same durable WORM file, forged chain. ---
+        // --- boot2: same retained local file, forged chain. ---
         let clock2 = MockClock::starting_at(0);
         let mut boot2 = AuditBoot::with_sink_and_worm(
             forged,
@@ -602,8 +598,8 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Positive durable restart: an UNtampered `_meta` chain over the same durable
-    /// WORM file verifies and the boot proceeds (anchors forward).
+    /// Positive restart: an untampered `_meta` chain over the same retained local
+    /// anchor file verifies and the boot proceeds (anchors forward).
     #[test]
     fn verify_then_anchor_accepts_untampered_durable_restart() {
         let path = std::env::temp_dir().join(format!(
@@ -626,7 +622,7 @@ mod tests {
             s
         };
 
-        // boot1 anchors the honest head durably.
+        // boot1 writes the honest head to the persistent local file.
         {
             let mut boot1 = AuditBoot::with_sink_and_worm(
                 mk(),
@@ -637,7 +633,7 @@ mod tests {
             boot1.verify_then_anchor(0).expect("boot1 anchors");
         }
 
-        // boot2 over the SAME durable WORM + the SAME (untampered) chain verifies
+        // boot2 over the same retained file + the same untampered chain verifies
         // cleanly and anchors forward.
         let mut boot2 = AuditBoot::with_sink_and_worm(
             mk(),
@@ -712,7 +708,7 @@ mod tests {
         assert!(!AnchorRole::Verify.is_owner());
     }
 
-    /// A VERIFY-only boot over an empty durable WORM (the owner has not anchored
+    /// A VERIFY-only boot over an empty local anchor (the owner has not anchored
     /// the baseline yet) passes on within-chain integrity alone and does NOT
     /// anchor — so it never re-baselines, and there is only ONE anchorer (the
     /// owner). RED before item 3: there was no verify-only path; the non-owner ran
@@ -733,8 +729,9 @@ mod tests {
     }
 
     /// The coherent single-owner topology across a concurrent restart (DB-free):
-    /// the OWNER anchors the honest baseline to a DURABLE file; a VERIFY-only
-    /// binary booting over the SAME durable WORM but a tampered (offline-rewritten)
+    /// the owner anchors the honest baseline to a persistent local file; a
+    /// VERIFY-only binary booting over that same retained file but a tampered
+    /// (offline-rewritten)
     /// chain REFUSES — and, because it never anchors, it cannot re-baseline the
     /// tampered chain. An honest verify-only boot over the untampered chain passes.
     #[test]
@@ -748,7 +745,7 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&path);
 
-        // OWNER anchors the honest baseline to the durable file.
+        // OWNER anchors the honest baseline to the persistent local file.
         {
             let mut honest = InMemorySink::new();
             honest
@@ -770,7 +767,7 @@ mod tests {
         }
 
         // VERIFY-only over a TAMPERED chain (BLOCK→ALLOW, re-linked) + the same
-        // durable WORM ⇒ head mismatch ⇒ REFUSE, and the WORM is untouched (no
+        // retained local anchor ⇒ head mismatch ⇒ REFUSE, and the file is untouched (no
         // re-baseline).
         {
             let mut forged = InMemorySink::new();
@@ -802,7 +799,7 @@ mod tests {
             );
         }
 
-        // VERIFY-only over the UNTAMPERED chain + same durable WORM ⇒ passes,
+        // VERIFY-only over the untampered chain + same retained file ⇒ passes,
         // still without anchoring.
         {
             let mut honest = InMemorySink::new();

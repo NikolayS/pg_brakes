@@ -1,9 +1,15 @@
 # pg_brakes — brief
 
+> **Historical design brief.** This frozen pre-implementation artifact is kept
+> for decision history and is not current product copy. Its sprint state,
+> replica/write posture, audit-anchor maturity, and broad false-negative claims
+> are superseded by [`ADR-0001`](../adr/0001-v0-1-safety-postures.md) and the
+> generated [`capability table`](../capabilities.md).
+
 ![license](https://img.shields.io/badge/license-Apache--2.0-3ddc97)
 ![spec](https://img.shields.io/badge/SPEC-v0.8%20·%20build--frozen-5b8cff)
 ![review](https://img.shields.io/badge/4%20review%20rounds-converged-3ddc97)
-![status](https://img.shields.io/badge/status-MVP%20build--ready%20·%20awaiting%20founder%20review-ffb454)
+![status](https://img.shields.io/badge/status-historical%20design%20brief-ffb454)
 
 > **Working title** (brand TBD; nine-lives / *Felis* leads).
 > *(Styled version: `brief.html` — open locally.)*

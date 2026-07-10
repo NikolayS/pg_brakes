@@ -67,7 +67,7 @@ DEMO_DB="${PGB_UP_DEMO_DB:-pgb_demo}"
 # daemons even if the repo tree is touched. Stable across runs.
 STATE_DIR="${PGB_UP_STATE_DIR:-${TMPDIR:-/tmp}/pg_brakes-up}"
 SOCKET_PATH="$STATE_DIR/applyd.sock"
-ANCHOR_PATH="$STATE_DIR/audit.anchor.worm"
+ANCHOR_PATH="$STATE_DIR/audit.anchor.dev"
 
 # Dev secrets (placeholders matching the local-stack WALL role; production sources
 # them from a secret store — see deploy/proxy.env.example).
@@ -229,12 +229,12 @@ log "applying OPT-IN strict PUBLIC lockdown to demo DB '$DEMO_DB' (deploy/sql/21
 # The audit-WRITER DSN — used ONLY by the proxy/applyd/warden daemons (the path that
 # legitimately appends the chain). It carries the INSERT-capable credential and MUST
 # NEVER be forwarded into the agent-facing pgb-mcp process.
-META_WRITER_DSN="host=$HOST port=$PRIMARY_PORT dbname=$DEMO_DB user=pgb_audit_writer password=$AUDIT_WRITER_PASSWORD"
+META_WRITER_DSN="host=$HOST port=$PRIMARY_PORT dbname=$DEMO_DB user=pgb_audit_writer password=$AUDIT_WRITER_PASSWORD sslmode=disable"
 # The audit-READER DSN — SELECT-only. This is what the agent-facing pgb-mcp `get_audit`
 # connects as, so the agent process can READ the audit tail but holds NO credential able
 # to forge audit rows (least privilege; the deleted TS server likewise never held a
 # write credential — it routed get_audit through applyd).
-META_READER_DSN="host=$HOST port=$PRIMARY_PORT dbname=$DEMO_DB user=pgb_audit_reader password=$AUDIT_READER_PASSWORD"
+META_READER_DSN="host=$HOST port=$PRIMARY_PORT dbname=$DEMO_DB user=pgb_audit_reader password=$AUDIT_READER_PASSWORD sslmode=disable"
 
 # ----------------------------------------------------------------------------
 # Helpers to launch + health-check a daemon.
@@ -266,7 +266,7 @@ env \
   PGB_BACKEND_HOST="$HOST" \
   PGB_BACKEND_PORT="$PRIMARY_PORT" \
   PGB_BACKEND_DB="$DEMO_DB" \
-  PGB_BACKEND_ROLE=pgb_agent \
+  PGB_PROXY_BACKEND_ROLE=pgb_agent \
   PGB_BACKEND_PASSWORD="$AGENT_PASSWORD" \
   PGB_POLICY_PATH="$REPO_ROOT/crates/policy/policy.example.yaml" \
   PGB_POLICY_ROLE=analytics \
@@ -311,12 +311,12 @@ env \
   PGB_APPLYD_SOCKET="$SOCKET_PATH" \
   PGB_APPROVER_PUBKEY="$APPROVER_PUBKEY" \
   PGB_POLICY_PATH="$REPO_ROOT/crates/policy/policy.example.yaml" \
-  PGB_POLICY_ROLE=analytics \
   PGB_BACKEND_HOST="$HOST" \
   PGB_BACKEND_PORT="$PRIMARY_PORT" \
   PGB_BACKEND_DB="$DEMO_DB" \
-  PGB_BACKEND_ROLE=pgb_applier \
+  PGB_APPLYD_ROLE=pgb_applier \
   PGB_BACKEND_PASSWORD="$APPLIER_PASSWORD" \
+  PGB_DEV_ALLOW_PLAINTEXT_PG=true \
   PGB_META_DSN="$META_WRITER_DSN" \
   PGB_AUDIT_SIGNING_KEY="$AUDIT_SIGNING_KEY" \
   PGB_ANCHOR_PATH="$ANCHOR_PATH" \
@@ -346,6 +346,8 @@ env \
   PGB_WARDEN_ADMIN_PASSWORD=unused-trust \
   PGB_AUDIT_WRITER_ROLE=pgb_audit_writer \
   PGB_AUDIT_WRITER_PASSWORD="$AUDIT_WRITER_PASSWORD" \
+  PGB_META_DSN="$META_WRITER_DSN" \
+  PGB_DEV_ALLOW_PLAINTEXT_PG=true \
   "$WARDEN_BIN" >"$WARDEN_LOG" 2>&1 &
 WARDEN_PID=$!
 track_pid warden "$WARDEN_PID"
@@ -367,11 +369,12 @@ PGB_PROXY_USER=pgb_agent
 PGB_PROXY_PASSWORD=$AGENT_PASSWORD
 PGB_PROXY_APP_NAME=pgb_proxy
 PGB_ROLE=pgb_agent
+PGB_APPLYD_ROLE=pgb_applier
 PGB_SESSION_ID=$SESSION_ID
-# The agent-facing PGB_META_DSN is the SELECT-only reader (get_audit reads, never
+# The agent-facing PGB_MCP_META_READER_DSN is the SELECT-only reader (get_audit reads, never
 # forges). The writer DSN is recorded separately for daemon restarts only — it is
 # NOT the value forwarded into the agent process.
-PGB_META_DSN=$META_READER_DSN
+PGB_MCP_META_READER_DSN=$META_READER_DSN
 PGB_META_WRITER_DSN=$META_WRITER_DSN
 PGB_AUDIT_SIGNING_KEY=$AUDIT_SIGNING_KEY
 PGB_ANCHOR_PATH=$ANCHOR_PATH
@@ -413,14 +416,15 @@ cat >&2 <<BANNER
     --env PGB_PROXY_REQUIRE_TLS=false \\
     --env PGB_ROLE=pgb_agent \\
     --env PGB_SESSION_ID=$SESSION_ID \\
+    --env PGB_APPLYD_ROLE=pgb_applier \\
     --env PGB_APPLYD_SOCKET=$SOCKET_PATH \\
-    --env PGB_META_DSN='$META_READER_DSN' \\
+    --env PGB_MCP_META_READER_DSN='$META_READER_DSN' \\
     -- $MCP_BIN
 
   Then ask Claude Code to:
     • read:    "query SELECT * FROM public.accounts"        → rows (bounded; through pgb-proxy)
     • refused: "propose_write DROP TABLE public.accounts"   → REFUSED (NOT_REHEARSABLE)
-    • bounded: "propose_write UPDATE public.accounts SET balance=0 WHERE id%2=0"
+    • bounded: "propose_write UPDATE public.accounts SET balance=0 WHERE id IN (2,4,6,8)"
                then dry_run → blast radius; apply_write → APPROVAL_REQUIRED
     • approve (operator, out-of-band — the signing key NEVER enters the agent path):
         the approver seed is in $STATE_DIR/approver.seed.hex; the operator calls
@@ -428,7 +432,7 @@ cat >&2 <<BANNER
         apply_write → COMMITTED, bounded + reversible.
     • verify:  PGB_META_DSN='$META_READER_DSN' \\
                PGB_AUDIT_SIGNING_KEY=$AUDIT_SIGNING_KEY \\
-               PGB_ANCHOR_PATH=$STATE_DIR/verify.anchor.worm \\
+               PGB_ANCHOR_PATH=$STATE_DIR/verify.anchor.dev \\
                $REPO_ROOT/target/debug/pgb-cli verify   → the chain verifies (read-only).
 
   Tear it all down:   deploy/down.sh

@@ -1,8 +1,9 @@
 -- pg_brakes — Layer 1 WALL: the hardened native agent role (idempotent).
 -- =====================================================================================
--- ✅ DEFAULT BYO HARDENING = AGENT-ROLE-ONLY (issue #108, M2). This file constrains the
--- agent/applier roles ONLY and NEVER mutates PUBLIC — it is SAFE to apply to an existing
--- BYO database (it touches no other role's privileges). The earlier version revoked
+-- DEFAULT BYO HARDENING = AGENT-ROLE-ONLY (issue #108, M2). This file constrains the
+-- named agent/applier roles and does not mutate PUBLIC. Review the cluster-wide role,
+-- membership, and per-role setting changes before applying it to an existing cluster.
+-- The earlier version revoked
 -- privileges FROM PUBLIC (function EXECUTE, CREATE/TEMP on schema public, lo_*), which
 -- mutated EVERY role and took down a live application DB (see KNOWN_DANGERS.md D1). Those
 -- "… FROM PUBLIC" statements have been MOVED OUT to the explicit, opt-in companion
@@ -16,27 +17,26 @@
 -- at the DB level (this file no longer revokes them globally). The agent's containment
 -- then rests on its AGENT-SPECIFIC controls (member-of-nothing, NOSUPERUSER/NOINHERIT, no
 -- write grant, default-deny on data) PLUS two orthogonal layers, split by path:
---   • THROUGH THE PROXY (the realistic agent path): the M2a fail-closed read classifier
+--   THROUGH THE PROXY (the realistic agent path): the Recognized Read Subset
 --     (crates/pgwire, #114/#115) Blocks the whole PUBLIC-default write class — SELECT
 --     lo_create()/lowrite()/any non-allowlisted or qualified fn, a custom operator, a
---     qualified/CONVERT/TypedString cast, or a FOR-lock all classify NotRead; CREATE
---     TEMP/CREATE TABLE public.x are DDL (NotRead). This is the un-foolable gate that
---     makes dropping the global PUBLIC revoke SAFE for the through-proxy path.
---   • DIRECT-TO-DB (agent bypassing the proxy): the §3 Layer-0 NETWORK BOUNDARY (pg_hba
+--     qualified/CONVERT/type-literal cast, a user-created Parse parameter OID, or a
+--     FOR-lock are denied; CREATE TEMP/CREATE TABLE public.x are DDL (NotRead). This
+--     syntactic gate is paired with explicit grants, a current green doctor catalog
+--     assessment, schema-change controls, and the proxy-only origin requirement.
+--   DIRECT-TO-DB (agent bypassing the proxy): the Layer-0 NETWORK BOUNDARY (pg_hba
 --     lets the agent connect ONLY from the proxy host) — now LOAD-BEARING for the
 --     DB-level residuals in this default.
 -- NOT a global PUBLIC revoke. The strict opt-in 21_public_lockdown.sql restores the
 -- DB-level belt-and-suspenders for dedicated DBs. See KNOWN_BYPASSES.md (B-lo).
 -- =====================================================================================
--- Source of truth: docs/spec/SPEC.md (v0.8) §3 (layer 1 WALL), §4 ("Network/roles — do
--- FIRST"), §5 (role-hardening matrix). decisions.md: "Native roles = the security wall,
--- hardened … 'not superuser' is insufficient." Issue #5.
+-- Current authority: capabilities.json, docs/adr/0001-v0-1-safety-postures.md, and
+-- KNOWN_BYPASSES.md. Files under docs/spec/ are frozen historical design records.
 --
--- This migration is the DETERMINISTIC FLOOR's first layer: it makes a hostile *raw*
--- libpq client (no proxy, no MCP) physically unable to read non-whitelisted data or to
--- write/escalate, EVEN BEFORE the proxy. Every line below maps to a row in the
--- role-hardening matrix that deploy/test/wall_matrix.sh asserts by ATTEMPTING the denied
--- action as the agent role and proving it fails.
+-- This migration is one defense layer. It removes named-role grants and attributes, but
+-- shared-database PUBLIC defaults remain; the proxy classifier and proxy-only network
+-- origin are load-bearing. deploy/test/wall_matrix.sh exercises the documented grants,
+-- denials, and residuals.
 --
 -- It is fully IDEMPOTENT: safe to run repeatedly (the dev substrate sources it on every
 -- `up`). Re-running re-asserts the hardened state (defends against config drift).
@@ -46,20 +46,21 @@
 -- only apply role) and revokes every default/inherited privilege FROM THOSE TWO ROLES (it
 -- NEVER mutates PUBLIC — issue #108), but it NO LONGER seeds any demo schema or grants any
 -- application tables. A BYO user applies THIS file against their existing database (PG
--- 14-18) — SAFE, because it touches only the agent/applier — then grants the agent/applier
--- ONLY their own allow-listed relations (the §6 GRANT pattern, see below). A user with a
+-- 14-18), reviews its cluster-wide named-role changes, then grants the agent/applier only
+-- their own allow-listed relations (the §6 GRANT pattern, see below). A user with a
 -- DEDICATED/greenfield DB MAY additionally apply the opt-in deploy/sql/21_public_lockdown.sql
--- for DB-level belt-and-suspenders (it revokes the dangerous defaults FROM PUBLIC — see its
--- ⚠️ header; can break an existing app). The dev/test/CI fixtures (the one-command `up.sh`,
+-- for DB-level belt-and-suspenders (it revokes dangerous defaults FROM PUBLIC and can break
+-- an existing app). The dev/test/CI fixtures (the one-command `up.sh`,
 -- the docker-compose stack, `wall_matrix.sh`) additionally apply both the strict
 -- `deploy/sql/21_public_lockdown.sql` (so the strict posture stays tested) AND the
 -- FIXTURE-ONLY seed `deploy/sql/20_demo_seed.sql` (the `allowed_read` / `secret_data` demo
 -- tables + their grants) so the matrix has a positive+negative read pair to assert against.
 -- A real BYO deployment does NOT apply `20_demo_seed.sql`.
 --
--- The role is the fixed name `pgb_agent` and is scoped to the connected database (the
--- dev substrate applies it against `postgres`). To re-target, change the name here OR run
--- this file against the intended database; identifiers are kept as plain literals (not
+-- The role names are fixed. Role creation, attributes, memberships, and ALTER ROLE SET
+-- defaults are cluster-wide; database, schema, function, and relation privileges below
+-- apply to the connected database. Use dedicated names and assess the whole cluster before
+-- applying this file. Identifiers are kept as plain literals (not
 -- psql :'vars') on purpose — psql does NOT interpolate :'var' inside the DO $$…$$ bodies
 -- this migration uses, so plain literals are the robust, no-surprise choice.
 --
@@ -111,8 +112,9 @@ ALTER ROLE pgb_agent
 -- the agent itself) defeats this pin. The AUTHORITATIVE search_path pin is the PROXY (S1),
 -- which IS WIRED to `SET search_path` per session on EVERY brokered backend connection
 -- (crates/proxy/src/session.rs `inject_search_path`, run on `connect_backend` right beside
--- the statement_timeout injection; ProxyConfig::DEFAULT_SEARCH_PATH = `pg_catalog, "public"`
--- matches THIS line). A fresh brokered session is always re-pinned, so no agent-chosen path
+-- the statement_timeout injection; ProxyConfig::DEFAULT_SEARCH_PATH is exactly
+-- `pg_catalog`, which is intentionally stricter than this defense-in-depth role default).
+-- A fresh brokered session is always re-pinned, so no agent-chosen path
 -- survives into a new session (proven by crates/proxy/tests/proxy_it.rs
 -- `proxy_pins_search_path_on_every_brokered_session`). This role-level line is
 -- defense-in-depth for the raw-client lens and to drift-correct on every re-apply.
@@ -124,6 +126,10 @@ ALTER ROLE pgb_agent
 -- (see the "search_path invariant" rows): the agent CAN mutate its path (documented PG
 -- behavior), yet STILL cannot read non-whitelisted data or write after maximal mutation.
 ALTER ROLE pgb_agent SET search_path = pg_catalog, "public";
+-- A promoted standby can become writable between two proxy frames. Keep every
+-- brokered session read-only even across that race; the proxy also re-attests
+-- pg_is_in_recovery before every executable pipeline and disconnects on loss.
+ALTER ROLE pgb_agent SET default_transaction_read_only = on;
 
 -- -------------------------------------------------------------------------------------
 -- 0b. The CONSTRAINED APPLY role `pgb_applier` (S5 #77 — least-privilege write path).
@@ -133,8 +139,11 @@ ALTER ROLE pgb_agent SET search_path = pg_catalog, "public";
 --     capture, reconciliation) is the PRIMARY control on what may be written. THIS role
 --     is DEFENSE-IN-DEPTH: it bounds what a bug in the apply path could even ATTEMPT at
 --     the DB level. It is DML-ONLY (SELECT/INSERT/UPDATE/DELETE on the application tables,
---     granted in §6 below) and CANNOT DDL — no CREATE/ALTER/DROP, NOT superuser, owns no
---     objects, member of nothing. Before #77 the only WORKING deployment ran applyd as the
+--     granted in §6 below). This migration removes CREATE on `public`, role memberships,
+--     and elevated role attributes; it does not prove the role owns no existing objects or
+--     lacks every other DDL-enabling privilege. Doctor performs that point-in-time catalog
+--     assessment and must be rerun after ownership, grant, role, or schema changes. Before
+--     #77 the only WORKING deployment ran applyd as the
 --     Postgres SUPERUSER (because `pgb_agent` is read-only and cannot write), so a bug in
 --     `guarded_apply_with_grant` could have issued arbitrary DDL. `pgb_applier` closes that.
 DO $$
@@ -171,7 +180,7 @@ GRANT  USAGE  ON SCHEMA public TO   pgb_applier;
 -- any other (drift defense). pgb_applier is write-capable, so the destructive predefined
 -- roles (pg_execute_server_program → COPY … PROGRAM; pg_read/write_server_files → server-
 -- file read/write; pg_write_all_data) matter MORE here, not less. These are belt-and-
--- suspenders (the role is NOSUPERUSER + member-of-nothing by construction), but re-asserting
+-- suspenders (the role is NOSUPERUSER and memberships are removed here), but re-asserting
 -- them every run is the whole point: a drifted GRANT can never silently arm the applier.
 DO $$
 DECLARE
@@ -336,7 +345,7 @@ GRANT USAGE ON SCHEMA public TO pgb_agent;
 --    at the DB level (the agent-only revoke above only covers functions present at apply
 --    time; there is no agent-scoped ALTER DEFAULT PRIVILEGES form, that targets a grantee
 --    not the agent). THROUGH THE PROXY (the realistic path) such a call is Blocked by the
---    M2a fail-closed read classifier (#114/#115): `SELECT some_fn()` is Read only if EVERY
+--    default-deny Recognized Read Subset (#114/#115): `SELECT some_fn()` is Read only if EVERY
 --    referenced function is on the read-safe allowlist, so a user/qualified/write function
 --    classifies NotRead → Blocked at the proxy floor. DIRECT-TO-DB it is gated by the §3
 --    network boundary (agent may connect only from the proxy host — now load-bearing). The
@@ -371,7 +380,7 @@ REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM pgb_agent;
 --    HONEST RESIDUAL (shared BYO DB): with this agent-only default the agent CAN still
 --    CREATE TEMP TABLE *and* CREATE a large object (lo_create/lowrite/...) at the DB level —
 --    write surfaces the global PUBLIC revoke used to close. Both are now gated NOT by a DB
---    revoke but, split by path: THROUGH THE PROXY by the M2a fail-closed read classifier
+--    revoke but, split by path: THROUGH THE PROXY by the default-deny Recognized Read Subset
 --    (#114/#115) — `SELECT lo_create()`/`lowrite()`/any non-allowlisted fn classifies
 --    NotRead → Blocked at the proxy floor, and `CREATE TEMP TABLE` is DDL (NotRead too);
 --    DIRECT-TO-DB by the §3 network boundary (the agent can only reach the DB from the proxy
@@ -441,8 +450,8 @@ COMMIT;
 -- default function-EXECUTE (on funcs created after apply), TEMP on the database (CREATE TEMP
 -- TABLE), and the in-DB large-object write built-ins — none can be denied by an agent-scoped
 -- revoke (they flow through PUBLIC). Those residuals are contained NOT by a global revoke but,
--- split by path: THROUGH THE PROXY (the realistic agent path) by the M2a fail-closed read
--- classifier (#114/#115 — SELECT lo_create()/write-fn/non-allowlisted-or-qualified call →
+-- split by path: THROUGH THE PROXY (the realistic agent path) by the M2a Recognized Read
+-- Subset classifier (#114/#115 — SELECT lo_create()/write-fn/non-allowlisted-or-qualified call →
 -- NotRead → Blocked; CREATE TEMP is DDL → NotRead), and DIRECT-TO-DB by the §3 network
 -- boundary (now load-bearing). See KNOWN_BYPASSES.md (B-lo) and
 -- docs/spec/SPEC.amendments.md (A-M2).
@@ -461,10 +470,11 @@ COMMIT;
 -- gated DML).
 --
 -- pgb_applier (S5 #77): the constrained write-path role applyd connects as. LOGIN,
--- NOSUPERUSER, NOCREATEDB/ROLE, NOREPLICATION, NOBYPASSRLS, no CREATE on public, owns
--- no objects -> it CANNOT DDL (no CREATE/ALTER/DROP). It is granted DML ONLY (SELECT/
+-- NOSUPERUSER, NOCREATEDB/ROLE, NOREPLICATION, NOBYPASSRLS, no CREATE on public, and
+-- memberships removed. It is granted DML ONLY (SELECT/
 -- INSERT/UPDATE/DELETE) on the application table(s) the USER grants it -- the defense-in-
 -- depth floor under the §4 application-layer apply guards (which remain the primary
--- control). The applyd IT proves both halves: a guarded write COMMITS as pgb_applier AND
--- a DDL attempt as pgb_applier is rejected with `permission denied`.
+-- control). The applyd IT proves a guarded write commits as pgb_applier and its tested DDL
+-- attempt is rejected. Doctor separately rejects ownership, memberships, CREATE/TRUNCATE/
+-- TRIGGER, and effective grants outside the envelope; that evidence is point-in-time.
 -- =====================================================================================

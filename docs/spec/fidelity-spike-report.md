@@ -1,4 +1,12 @@
-# S0 fidelity-spike report — 🚦 THE GATE (issue #8)
+# Historical S0 fidelity-spike report
+
+> **Historical design evidence, not current product status.** This report records
+> an early throwaway spike against the then-current frozen design. Current claims
+> are governed by [`capabilities.json`](../../capabilities.json),
+> [`ADR-0001`](../adr/0001-v0-1-safety-postures.md), and the generated
+> [`capability table`](../capabilities.md). In particular, its broad predicate,
+> trigger/cascade, and typed-inverse examples are outside the current v0.1
+> Certified Write Envelope.
 
 > **Throwaway spike** (`spikes/fidelity`, `publish = false`). It red-tests the
 > two riskiest assumptions of the whole product *in week 2, not week 10*

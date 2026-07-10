@@ -24,6 +24,7 @@ pgb-pgwire = { path = "../pgwire" }
 # The `pg` feature pulls in the Postgres `_meta` sink + the S5 `AuditBoot` wiring
 # so the running proxy persists + anchors ONE shared `_meta` chain (issue #64).
 pgb-audit = { path = "../audit", features = ["pg"] }
+pgb-pg-client = { path = "../pg-client" }
 
 # Async runtime + byte-level control of the FE/BE loop (matches pgwire).
 tokio = { version = "1", features = ["io-util", "macros", "rt", "rt-multi-thread", "net", "time", "sync"] }

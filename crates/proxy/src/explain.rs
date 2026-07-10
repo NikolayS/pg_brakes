@@ -12,13 +12,14 @@
 //! This gate is **advisory**: it trusts the PostgreSQL planner's *estimate*, and
 //! a planner misestimation (stale stats, a correlated predicate the planner
 //! underestimates, a `LIMIT` it discounts) can let an actually-heavy query slip
-//! the ceiling. So it is **never the sole DoS backstop**. The un-foolable
-//! guarantees remain the **`statement_timeout`** (caps wall-clock), the
+//! the ceiling. So it is **never the sole DoS backstop**. The runtime controls
+//! remain the **`statement_timeout`** (caps wall-clock), the
 //! **byte/row mid-stream cutoff** ([`crate::budget`], caps a single statement's
 //! volume), the **per-window cumulative budget** ([`crate::window`], caps
 //! slow-drip), and the out-of-band **warden**. The EXPLAIN gate is
 //! defense-in-depth that stops the *obvious* heavy plan ~for free, before it
-//! runs.
+//! runs. These controls bound duration and returned disclosure; they do not
+//! undo an external side effect.
 //!
 //! It is **fail-closed**: if `EXPLAIN` itself errors (the SQL doesn't plan, a
 //! permission error, a backend error) or its output can't be parsed into an
@@ -48,7 +49,7 @@ use pgb_policy::RoleBudget;
 /// budget's explicit `max_plan_cost` and the row ceiling is its explicit
 /// `max_plan_rows` — **both independent of the single-shot cutoff caps**. The
 /// EXPLAIN gate is advisory (planner *estimates*); coupling its row dimension to
-/// the un-foolable single-shot `max_rows` cutoff would let an over-estimate
+/// the enforced single-shot `max_rows` cutoff would let an over-estimate
 /// pre-empt the real cutoff (an un-analyzed table the planner over-estimates
 /// would be blocked even though the actual result is tiny). So `max_plan_rows`
 /// defaults generously high; the cost ceiling is the primary EXPLAIN dimension.

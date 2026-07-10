@@ -1,7 +1,8 @@
-//! Audit recording for the proxy (SPEC §3/§4 "Records every statement incl.
-//! rejects").
+//! Audit recording for statement outcomes observed by the proxy enforcement
+//! boundary.
 //!
-//! Every gate verdict — allow, block, reject — and every mid-stream cutoff is
+//! Gate verdicts produced by the session loop—allow, block, reject—and
+//! mid-stream cutoffs are
 //! appended to a hash-chained [`pgb_audit`] sink, stamped from a `core::Clock`
 //! so the chain order is deterministic and wall-clock-free. The recorder owns
 //! the principal (the audited agent role + session id) and the
@@ -9,7 +10,7 @@
 //! loop produces.
 //!
 //! The sink is a trait object so the proxy can write to an [`pgb_audit::InMemorySink`]
-//! in tests and the Postgres `_meta` sink in production without changing the
+//! in tests and the Postgres `_meta` sink in a deployed runtime without changing the
 //! session loop.
 
 use std::sync::{Arc, Mutex};

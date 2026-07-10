@@ -20,11 +20,13 @@
 //! overrun, or a rejected statement all stop the offending statement (or the
 //! connection) rather than letting bytes through ungated.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use pgb_pgwire::backend::{BackendMessage, TransactionStatus};
-use pgb_pgwire::frontend::PROTOCOL_VERSION_3;
+use pgb_pgwire::frontend::{PROTOCOL_VERSION_3, TargetKind};
 use pgb_pgwire::scram::{
     AuthenticationSasl, AuthenticationSaslContinue, AuthenticationSaslFinal, SaslInitialResponse,
     SaslResponse,
@@ -35,10 +37,11 @@ use pgb_pgwire::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_rustls::rustls::pki_types::ServerName;
 
-use crate::auth::{ScramServer, ScramVerifier};
+use crate::auth::{ScramClient, ScramServer, ScramVerifier};
 use crate::budget::{Budget, BudgetOutcome};
-use crate::config::{BackendTarget, ProxyConfig};
+use crate::config::{BackendTarget, BackendTlsConfig, ProxyConfig};
 use crate::enforce::{Enforcement, GateDecision};
 use crate::explain::{
     EXPLAIN_FAIL_CLOSED_CODE, EstimateDecision, ExplainCeiling, ExplainGate, explain_wrap,
@@ -91,9 +94,15 @@ pub async fn serve_connection(
     tls: Option<Arc<tokio_rustls::TlsAcceptor>>,
     recorder: Recorder,
     session_id: String,
+    role_window: Arc<Mutex<WindowMeter>>,
 ) -> Result<(), SessionError> {
     tcp.set_nodelay(true).ok();
-    let (mut stream, encrypted) = startup_and_tls(tcp, &tls, cfg.require_tls).await?;
+    let (mut stream, encrypted) = tokio::time::timeout(
+        Duration::from_millis(cfg.client_frame_timeout_ms),
+        startup_and_tls(tcp, &tls, cfg.require_tls),
+    )
+    .await
+    .map_err(|_| agent_frame_timeout("TLS/startup negotiation"))??;
 
     // (1b) Post-handshake encryption check (fail-closed): when the deployment
     // requires TLS, the session must NOT proceed to auth/queries unless the
@@ -113,7 +122,7 @@ pub async fn serve_connection(
     }
 
     // Read the real StartupMessage (post-TLS).
-    let body = read_startup_body(&mut stream).await?;
+    let body = read_agent_startup(&mut stream, cfg.client_frame_timeout_ms).await?;
     let startup = StartupMessage::decode_body(body)?;
     if startup.protocol_version != PROTOCOL_VERSION_3 {
         send_fatal(&mut stream, "0A000", "unsupported protocol version").await?;
@@ -130,15 +139,50 @@ pub async fn serve_connection(
     // 14-18; it must NOT advertise a hardcoded 18.0 to a 14-17 backend). If the
     // backend is unreachable the session fails closed here, before the agent sees
     // an AuthenticationOk it can't follow up on.
-    let mut backend =
-        connect_backend(&cfg.backend, cfg.statement_timeout_ms, &cfg.search_path).await?;
+    let mut backend = connect_backend(
+        &cfg.backend,
+        cfg.backend_tls.as_ref(),
+        cfg.require_backend_recovery,
+        cfg.statement_timeout_ms,
+        &cfg.search_path,
+    )
+    .await?;
+
+    // Per-Execute recovery checks must not be injected into the agent's backend
+    // stream: an agent may withhold Sync, leaving Parse/Bind/Execute responses
+    // pending there. A dedicated connection to the exact same postmaster keeps
+    // those checks independent of agent protocol state. Fail closed unless both
+    // connections prove the same running PostgreSQL instance before startup is
+    // acknowledged to the agent.
+    if cfg.require_backend_recovery {
+        let mut attestor = connect_backend(
+            &cfg.backend,
+            cfg.backend_tls.as_ref(),
+            true,
+            cfg.statement_timeout_ms,
+            &cfg.search_path,
+        )
+        .await?;
+        let execution_identity = backend_instance_identity(&mut backend.stream).await?;
+        let attestor_identity = backend_instance_identity(&mut attestor.stream).await?;
+        ensure_same_backend_instance(&execution_identity, &attestor_identity)?;
+        backend.recovery_attestor = Some(attestor.stream);
+    }
 
     // Auth ok + backend up → send the post-auth startup sequence to the agent,
     // forwarding the backend's real `server_version`.
     finish_agent_startup(&mut stream, &backend.server_version).await?;
 
     // (4) The enforced query loop.
-    query_loop(&mut stream, &mut backend, &cfg, &recorder, &session_id).await
+    query_loop(
+        &mut stream,
+        &mut backend,
+        &cfg,
+        &recorder,
+        &session_id,
+        &role_window,
+    )
+    .await
 }
 
 /// Handle the `SSLRequest` negotiation and (when configured) upgrade to TLS.
@@ -226,10 +270,40 @@ async fn peek_exact(tcp: &mut TcpStream, buf: &mut [u8]) -> Result<(), SessionEr
         if n == 0 {
             return Err(SessionError::Handshake("connection closed during startup"));
         }
-        // Brief yield so the kernel buffers more; bounded by the OS — the peer
-        // either sends the rest of the 8-byte header or we error out.
+        // Brief yield so the kernel buffers more. `serve_connection` wraps this
+        // negotiation in the configured client-frame deadline.
         tokio::task::yield_now().await;
     }
+}
+
+fn agent_frame_timeout(phase: &str) -> SessionError {
+    SessionError::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("agent {phase} exceeded the configured frame receive deadline"),
+    ))
+}
+
+async fn read_agent_startup<S>(stream: &mut S, timeout_ms: u64) -> Result<Bytes, SessionError>
+where
+    S: AsyncRead + Unpin,
+{
+    tokio::time::timeout(Duration::from_millis(timeout_ms), read_startup_body(stream))
+        .await
+        .map_err(|_| agent_frame_timeout("startup frame"))?
+        .map_err(SessionError::Protocol)
+}
+
+async fn read_agent_tagged_frame<S>(
+    stream: &mut S,
+    timeout_ms: u64,
+) -> Result<Option<RawFrame>, SessionError>
+where
+    S: AsyncRead + Unpin,
+{
+    tokio::time::timeout(Duration::from_millis(timeout_ms), read_tagged_frame(stream))
+        .await
+        .map_err(|_| agent_frame_timeout("tagged frame"))?
+        .map_err(SessionError::Protocol)
 }
 
 /// Run the SCRAM-SHA-256 server handshake against the agent (SPEC §7 S1).
@@ -244,7 +318,7 @@ where
     write_frame(stream, &offer.encode()).await?;
 
     // client-first: a 'p' SASLInitialResponse.
-    let frame = read_tagged_frame(stream)
+    let frame = read_agent_tagged_frame(stream, cfg.client_frame_timeout_ms)
         .await?
         .ok_or(SessionError::Handshake("eof before SASLInitialResponse"))?;
     if frame.tag != b'p' {
@@ -274,7 +348,7 @@ where
     write_frame(stream, &cont.encode()).await?;
 
     // client-final: a 'p' SASLResponse.
-    let frame = read_tagged_frame(stream)
+    let frame = read_agent_tagged_frame(stream, cfg.client_frame_timeout_ms)
         .await?
         .ok_or(SessionError::Handshake("eof before SASLResponse"))?;
     if frame.tag != b'p' {
@@ -358,7 +432,11 @@ where
 
 /// A backend (proxy→PG) connection as the WALL role.
 struct Backend {
-    stream: TcpStream,
+    stream: AgentStream,
+    /// Independent same-postmaster connection used for recovery re-attestation
+    /// before every execution-causing agent frame. It never carries agent frames,
+    /// so withheld Sync and pending backend responses cannot desynchronize it.
+    recovery_attestor: Option<AgentStream>,
     /// The backend's real `server_version`, captured from its startup
     /// `ParameterStatus` (C1 #102) and forwarded verbatim to the agent so the
     /// proxy is a transparent version pass-through across the supported PG 14-18
@@ -371,11 +449,10 @@ struct Backend {
 /// deterministic floor pins: `statement_timeout` **and** `search_path` (SPEC §3
 /// layer-1 WALL "search_path pinned" + §3 layer-2 timeout injection).
 ///
-/// The local-stack primary trusts local connections (auth is `trust` for the
-/// boundary's loopback), so the proxy sends a `StartupMessage` and expects
-/// `AuthenticationOk`. (Terminate-and-originate: the agent's SCRAM proof gates
-/// reaching this point; the backend trusts the network boundary — SPEC §3
-/// layer 0. TLS to the backend is out of MVP scope and noted in the PR.)
+/// The proxy sends a fresh `StartupMessage` and supports backend `trust`,
+/// cleartext-password (for local development), or SCRAM-SHA-256. It refuses MD5.
+/// This is terminate-and-originate: the agent's SCRAM proof gates reaching this
+/// point, and a separate backend SCRAM client authenticates the WALL role.
 ///
 /// Because **every** brokered agent connection runs through here on a **fresh**
 /// backend session, the `search_path` pin is re-applied unconditionally before
@@ -386,11 +463,45 @@ struct Backend {
 /// never widen access; it makes the code match the SPEC/WALL docs).
 async fn connect_backend(
     target: &BackendTarget,
+    tls: Option<&BackendTlsConfig>,
+    require_recovery: bool,
     statement_timeout_ms: u64,
     search_path: &str,
 ) -> Result<Backend, SessionError> {
     let mut stream = TcpStream::connect((target.host.as_str(), target.port)).await?;
     stream.set_nodelay(true).ok();
+
+    // PostgreSQL negotiates TLS before StartupMessage. A configured backend TLS
+    // posture is strict: require `S`, validate the certificate chain against the
+    // configured CA, and verify the configured DNS name. Never retry plaintext.
+    let mut stream: AgentStream = if let Some(tls) = tls {
+        stream.write_all(&SslRequest.encode()).await?;
+        stream.flush().await?;
+        let response = stream.read_u8().await?;
+        if response != b'S' {
+            return Err(SessionError::Backend(format!(
+                "PostgreSQL backend refused TLS (SSLRequest response 0x{response:02x}); \
+                 refusing plaintext downgrade"
+            )));
+        }
+        let server_name = ServerName::try_from(tls.server_name.clone()).map_err(|e| {
+            SessionError::Backend(format!(
+                "invalid backend TLS server name `{}`: {e}",
+                tls.server_name
+            ))
+        })?;
+        let client_config = crate::tls::backend_client_config(tls).map_err(|e| {
+            SessionError::Backend(format!("invalid backend TLS CA configuration: {e}"))
+        })?;
+        let connector = tokio_rustls::TlsConnector::from(client_config);
+        let encrypted = connector
+            .connect(server_name, stream)
+            .await
+            .map_err(|e| SessionError::Backend(format!("backend TLS verification failed: {e}")))?;
+        Box::new(encrypted)
+    } else {
+        Box::new(stream)
+    };
 
     let startup = StartupMessage {
         protocol_version: PROTOCOL_VERSION_3,
@@ -420,15 +531,20 @@ async fn connect_backend(
     if statement_timeout_ms > 0 {
         inject_statement_timeout(&mut stream, statement_timeout_ms).await?;
     }
+    if require_recovery {
+        attest_physical_read_replica(&mut stream).await?;
+    }
     Ok(Backend {
         stream,
+        recovery_attestor: None,
         server_version,
     })
 }
 
 /// Consume backend startup messages until the first `ReadyForQuery`. Handles the
-/// trust/cleartext/MD5 auth replies the local-stack might send; SCRAM to the
-/// backend is not required on the loopback boundary.
+/// trust/cleartext/SCRAM auth replies. SCRAM is terminated and originated: the
+/// proxy proves the backend-role password and verifies the backend's final
+/// signature; agent credentials are never forwarded.
 ///
 /// Returns the backend's real `server_version`, captured from the startup
 /// `ParameterStatus('S')` stream (C1 #102) so the proxy can forward it verbatim
@@ -445,6 +561,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut server_version = String::new();
+    let mut scram: Option<ScramClient> = None;
     loop {
         let frame = read_tagged_frame(stream)
             .await?
@@ -458,11 +575,48 @@ where
                 };
                 write_frame(stream, &pw.encode()).await?;
             }
-            BackendMessage::AuthenticationMd5Password { .. }
-            | BackendMessage::AuthenticationSasl(_) => {
+            BackendMessage::AuthenticationSasl(offered) => {
+                if !offered.mechanisms.iter().any(|m| m == "SCRAM-SHA-256") {
+                    return Err(SessionError::Backend(
+                        "backend SASL offer does not include SCRAM-SHA-256".into(),
+                    ));
+                }
+                let client = ScramClient::new(&target.role, &target.password);
+                let initial = FrontendMessage::SaslInitialResponse(SaslInitialResponse {
+                    mechanism: "SCRAM-SHA-256".to_string(),
+                    initial_response: Some(Bytes::copy_from_slice(
+                        client.client_first().as_bytes(),
+                    )),
+                });
+                write_frame(stream, &initial.encode()).await?;
+                scram = Some(client);
+            }
+            BackendMessage::AuthenticationSaslContinue(challenge) => {
+                let client = scram.as_mut().ok_or_else(|| {
+                    SessionError::Backend("backend sent SASLContinue before SASL offer".into())
+                })?;
+                let server_first = std::str::from_utf8(&challenge.data).map_err(|_| {
+                    SessionError::Backend("backend SCRAM challenge is not UTF-8".into())
+                })?;
+                let final_message = client.handle_server_first(server_first)?;
+                let response = FrontendMessage::SaslResponse(SaslResponse {
+                    data: Bytes::from(final_message),
+                });
+                write_frame(stream, &response.encode()).await?;
+            }
+            BackendMessage::AuthenticationSaslFinal(final_message) => {
+                let client = scram.as_ref().ok_or_else(|| {
+                    SessionError::Backend("backend sent SASLFinal before SASL offer".into())
+                })?;
+                let server_final = std::str::from_utf8(&final_message.data).map_err(|_| {
+                    SessionError::Backend("backend SCRAM final message is not UTF-8".into())
+                })?;
+                client.verify_server_final(server_final)?;
+            }
+            BackendMessage::AuthenticationMd5Password { .. } => {
                 return Err(SessionError::Backend(
-                    "backend requires md5/scram auth; the local-stack boundary uses \
-                     trust on loopback (MVP). Configure trust or extend backend auth."
+                    "backend requires MD5 authentication, which is deliberately unsupported; \
+                     configure SCRAM-SHA-256"
                         .into(),
                 ));
             }
@@ -486,10 +640,10 @@ where
 
 /// Inject `statement_timeout` via an extended-protocol round-trip on the backend
 /// (Parse/Bind/Execute/Sync), draining to `ReadyForQuery`.
-async fn inject_statement_timeout(
-    stream: &mut TcpStream,
-    timeout_ms: u64,
-) -> Result<(), SessionError> {
+async fn inject_statement_timeout<S>(stream: &mut S, timeout_ms: u64) -> Result<(), SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // A parameterless SET via the extended protocol (we force extended for
     // ourselves too — no simple query path anywhere).
     let sql = format!("SET statement_timeout = {timeout_ms}");
@@ -506,7 +660,10 @@ async fn inject_statement_timeout(
 /// the same self-issued extended-protocol path the proxy uses for its own
 /// `statement_timeout` (no simple-query path anywhere), and like that injection it
 /// fails the session closed if the backend reports an error.
-async fn inject_search_path(stream: &mut TcpStream, search_path: &str) -> Result<(), SessionError> {
+async fn inject_search_path<S>(stream: &mut S, search_path: &str) -> Result<(), SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let sql = format!("SET search_path = {search_path}");
     send_extended_unit(stream, &sql).await?;
     drain_to_ready(stream).await
@@ -514,7 +671,10 @@ async fn inject_search_path(stream: &mut TcpStream, search_path: &str) -> Result
 
 /// Send a single statement through the backend via Parse/Bind/Describe-less/
 /// Execute/Sync (unnamed statement + portal).
-async fn send_extended_unit(stream: &mut TcpStream, sql: &str) -> Result<(), SessionError> {
+async fn send_extended_unit<S>(stream: &mut S, sql: &str) -> Result<(), SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let parse = FrontendMessage::Parse {
         statement: String::new(),
         sql: sql.to_string(),
@@ -537,9 +697,61 @@ async fn send_extended_unit(stream: &mut TcpStream, sql: &str) -> Result<(), Ses
     Ok(())
 }
 
+/// Send one proxy-internal extended-protocol unit under private statement and
+/// portal names, closing both before `Sync`.
+///
+/// Unlike startup GUC injection and EXPLAIN, recovery re-attestation also runs
+/// between agent pipelines on a long-lived backend. It must therefore never
+/// replace the agent's unnamed prepared statement or portal.
+async fn send_named_extended_unit<S>(stream: &mut S, sql: &str) -> Result<(), SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    static NEXT_ATTESTATION: AtomicU64 = AtomicU64::new(1);
+    let suffix = NEXT_ATTESTATION.fetch_add(1, Ordering::Relaxed);
+    let statement = format!("__pgb_recovery_attestation_s_{suffix}");
+    let portal = format!("__pgb_recovery_attestation_p_{suffix}");
+    let parse = FrontendMessage::Parse {
+        statement: statement.clone(),
+        sql: sql.to_string(),
+        param_types: vec![],
+    };
+    let bind = FrontendMessage::Bind {
+        portal: portal.clone(),
+        statement: statement.clone(),
+        rest: Bytes::from_static(&[0, 0, 0, 0, 0, 0]),
+    };
+    let execute = FrontendMessage::Execute {
+        portal: portal.clone(),
+        max_rows: 0,
+    };
+    let close_portal = FrontendMessage::Close {
+        kind: TargetKind::Portal,
+        name: portal,
+    };
+    let close_statement = FrontendMessage::Close {
+        kind: TargetKind::Statement,
+        name: statement,
+    };
+    for frame in [
+        parse.encode(),
+        bind.encode(),
+        execute.encode(),
+        close_portal.encode(),
+        close_statement.encode(),
+        FrontendMessage::Sync.encode(),
+    ] {
+        write_frame(stream, &frame).await?;
+    }
+    Ok(())
+}
+
 /// Drain backend frames until `ReadyForQuery`, returning an error if the backend
 /// reported one.
-async fn drain_to_ready(stream: &mut TcpStream) -> Result<(), SessionError> {
+async fn drain_to_ready<S>(stream: &mut S) -> Result<(), SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     loop {
         let frame = read_tagged_frame(stream)
             .await?
@@ -554,6 +766,165 @@ async fn drain_to_ready(stream: &mut TcpStream) -> Result<(), SessionError> {
         if matches!(msg, BackendMessage::ReadyForQuery { .. }) {
             return Ok(());
         }
+    }
+}
+
+/// Stable identity of one running PostgreSQL postmaster. Physical replicas share
+/// a system identifier, so the postmaster start identity is also required.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BackendInstanceIdentity {
+    system_identifier: String,
+    postmaster_started_unix_micros: String,
+}
+
+/// Read a stable running-instance identity over an otherwise-idle backend.
+async fn backend_instance_identity<S>(
+    stream: &mut S,
+) -> Result<BackendInstanceIdentity, SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    send_named_extended_unit(
+        stream,
+        "SELECT system_identifier::text, \
+                (extract(epoch FROM pg_postmaster_start_time()) * 1000000)::numeric::text \
+         FROM pg_control_system()",
+    )
+    .await?;
+    let mut observed: Option<BackendInstanceIdentity> = None;
+    let mut backend_error: Option<String> = None;
+    loop {
+        let frame = read_tagged_frame(stream).await?.ok_or_else(|| {
+            SessionError::Backend("backend closed during instance identity proof".into())
+        })?;
+        match frame.tag {
+            b'D' => {
+                let BackendMessage::DataRow { columns } =
+                    BackendMessage::decode(frame.tag, frame.body)?
+                else {
+                    return Err(SessionError::Backend(
+                        "invalid DataRow during instance identity proof".into(),
+                    ));
+                };
+                if columns.len() != 2 || observed.is_some() {
+                    return Err(SessionError::Backend(
+                        "instance identity proof returned an unexpected row shape".into(),
+                    ));
+                }
+                let text = |value: &Option<Bytes>, label: &str| {
+                    let bytes = value.as_ref().ok_or_else(|| {
+                        SessionError::Backend(format!(
+                            "instance identity proof returned NULL for {label}"
+                        ))
+                    })?;
+                    std::str::from_utf8(bytes).map(str::to_owned).map_err(|_| {
+                        SessionError::Backend(format!(
+                            "instance identity proof returned non-UTF8 {label}"
+                        ))
+                    })
+                };
+                observed = Some(BackendInstanceIdentity {
+                    system_identifier: text(&columns[0], "system_identifier")?,
+                    postmaster_started_unix_micros: text(&columns[1], "postmaster_start_time")?,
+                });
+            }
+            b'E' => {
+                if let BackendMessage::ErrorResponse { fields } =
+                    BackendMessage::decode(frame.tag, frame.body)?
+                {
+                    backend_error = Some(diag(&fields));
+                }
+            }
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    if let Some(error) = backend_error {
+        return Err(SessionError::Backend(format!(
+            "instance identity proof failed: {error}"
+        )));
+    }
+    observed.ok_or_else(|| SessionError::Backend("instance identity proof returned no row".into()))
+}
+
+fn ensure_same_backend_instance(
+    execution: &BackendInstanceIdentity,
+    attestor: &BackendInstanceIdentity,
+) -> Result<(), SessionError> {
+    if execution == attestor {
+        Ok(())
+    } else {
+        Err(SessionError::Backend(format!(
+            "recovery attestor is not connected to the execution postmaster \
+             (execution={execution:?}, attestor={attestor:?})"
+        )))
+    }
+}
+
+/// Prove the selected production-read backend is a physical standby, not merely
+/// a primary endpoint labelled "replica" in configuration.
+async fn attest_physical_read_replica<S>(stream: &mut S) -> Result<(), SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    send_named_extended_unit(
+        stream,
+        "SELECT pg_is_in_recovery(), \
+                current_setting('transaction_read_only') = 'on', \
+                current_setting('default_transaction_read_only') = 'on'",
+    )
+    .await?;
+    let mut observed: Option<(bool, bool, bool)> = None;
+    let mut backend_error: Option<String> = None;
+    loop {
+        let frame = read_tagged_frame(stream).await?.ok_or_else(|| {
+            SessionError::Backend("backend closed during replica attestation".into())
+        })?;
+        match frame.tag {
+            b'D' => {
+                let BackendMessage::DataRow { columns } =
+                    BackendMessage::decode(frame.tag, frame.body)?
+                else {
+                    return Err(SessionError::Backend(
+                        "invalid DataRow during replica attestation".into(),
+                    ));
+                };
+                if columns.len() != 3 {
+                    return Err(SessionError::Backend(
+                        "replica attestation returned the wrong column count".into(),
+                    ));
+                }
+                let truth = |value: &Option<Bytes>| {
+                    value.as_ref().is_some_and(|bytes| bytes.as_ref() == b"t")
+                };
+                observed = Some((truth(&columns[0]), truth(&columns[1]), truth(&columns[2])));
+            }
+            b'E' => {
+                if let BackendMessage::ErrorResponse { fields } =
+                    BackendMessage::decode(frame.tag, frame.body)?
+                {
+                    backend_error = Some(diag(&fields));
+                }
+            }
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    if let Some(error) = backend_error {
+        return Err(SessionError::Backend(format!(
+            "replica attestation query failed: {error}"
+        )));
+    }
+    match observed {
+        Some((true, true, true)) => Ok(()),
+        Some((in_recovery, read_only, default_read_only)) => Err(SessionError::Backend(format!(
+            "production-read backend is not a physical read-only replica \
+             (pg_is_in_recovery={in_recovery}, transaction_read_only={read_only}, \
+              default_transaction_read_only={default_read_only})"
+        ))),
+        None => Err(SessionError::Backend(
+            "replica attestation returned no row".into(),
+        )),
     }
 }
 
@@ -574,10 +945,13 @@ async fn drain_to_ready(stream: &mut TcpStream) -> Result<(), SessionError> {
 /// `EXPLAIN` does not execute the statement, so this is safe to run as a
 /// pre-flight probe; `statement_timeout` (already injected on the backend) also
 /// bounds a pathological planning time.
-async fn run_explain_on_backend(
-    backend: &mut TcpStream,
+async fn run_explain_on_backend<S>(
+    backend: &mut S,
     sql: &str,
-) -> Result<Result<Option<String>, String>, SessionError> {
+) -> Result<Result<Option<String>, String>, SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     send_extended_unit(backend, &explain_wrap(sql)).await?;
 
     let mut first_line: Option<String> = None;
@@ -630,20 +1004,23 @@ async fn run_explain_on_backend(
 ///
 /// Fail-closed: an EXPLAIN error, an empty plan, or an unparseable estimate all
 /// block. The gate is advisory (planner misestimation can defeat it) — the
-/// un-foolable backstops are `statement_timeout` + the byte/row cutoff + the
+/// downstream runtime controls are `statement_timeout` + the byte/row cutoff + the
 /// per-window budget + the warden.
-async fn explain_preflight(
+async fn explain_preflight<S>(
     gate: &ExplainGate,
-    backend: &mut TcpStream,
+    backend: &mut S,
     recorder: &Recorder,
     session_id: &str,
     sql: &str,
-) -> Result<Option<PendingError>, SessionError> {
+) -> Result<Option<PendingError>, SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // An agent statement that is ITSELF a (non-ANALYZE) `EXPLAIN` of a read
     // (`explain_plan`) PLANS only — it never executes the inner query — so there
     // is no execution cost/volume to pre-flight. Wrapping it in another `EXPLAIN`
     // would also be invalid ("Explain must be root of the plan"). Skip the cost
-    // pre-flight; the un-foolable floors (byte/row cutoff on the plan output, the
+    // pre-flight; the runtime floors (byte/row cutoff on the plan output, the
     // per-window budget, statement_timeout, the warden) still apply to the
     // statement itself.
     if pgb_pgwire::is_explain(sql) {
@@ -711,6 +1088,52 @@ struct PendingError {
     message: String,
 }
 
+/// Frontend frames that can invoke PostgreSQL parsing/type-input/execution work.
+/// Each one receives a fresh recovery check on the independent attestor stream;
+/// in particular, every `Execute` is checked even when the client withholds Sync.
+fn requires_recovery_attestation(msg: &FrontendMessage) -> bool {
+    matches!(
+        msg,
+        FrontendMessage::Parse { .. }
+            | FrontendMessage::Bind { .. }
+            | FrontendMessage::Execute { .. }
+    )
+}
+
+async fn reattest_before_agent_frame<S>(
+    agent: &mut S,
+    backend: &mut Backend,
+    recorder: &Recorder,
+    session_id: &str,
+) -> Result<(), SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let result = match backend.recovery_attestor.as_mut() {
+        Some(attestor) => attest_physical_read_replica(attestor).await,
+        None => Err(SessionError::Backend(
+            "production-read session has no same-instance recovery attestor".into(),
+        )),
+    };
+    if let Err(error) = result {
+        let reason = format!(
+            "production-read backend recovery re-attestation failed; \
+             terminating before query execution: {error}"
+        );
+        recorder
+            .block(
+                session_id,
+                "<backend recovery re-attestation>",
+                "BACKEND_RECOVERY_LOST",
+                Some(reason.clone()),
+            )
+            .map_err(SessionError::Audit)?;
+        send_fatal(agent, "57P01", &reason).await?;
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// The enforced FE/BE query loop.
 ///
 /// Implements PostgreSQL's extended-protocol error semantics: a blocked/rejected
@@ -726,6 +1149,7 @@ async fn query_loop<S>(
     cfg: &ProxyConfig,
     recorder: &Recorder,
     session_id: &str,
+    role_window: &Arc<Mutex<WindowMeter>>,
 ) -> Result<(), SessionError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -735,13 +1159,11 @@ where
     // cumulative per-window volume meter (anti slow-drip), both driven by the
     // injected clock so the window boundary is deterministic.
     let explain_gate = ExplainGate::new(ExplainCeiling::for_role(&cfg.budget));
-    let mut window = WindowMeter::for_window(&cfg.budget.per_window);
     let clock = recorder.clock();
     // When `Some`, we are skipping frames until the next Sync, then will emit it.
     let mut pending: Option<PendingError> = None;
-
     loop {
-        let frame = match read_tagged_frame(agent).await? {
+        let frame = match read_agent_tagged_frame(agent, cfg.client_frame_timeout_ms).await? {
             Some(f) => f,
             None => return Ok(()), // clean disconnect between messages
         };
@@ -785,6 +1207,13 @@ where
         match gate.gate(&msg) {
             GateDecision::Allow { sql } => {
                 if let Some(sql) = sql {
+                    // The proxy's advisory EXPLAIN is itself an internal Execute.
+                    // Guard it before touching the execution connection, then
+                    // attest again below so the agent Parse also has an adjacent
+                    // proof after EXPLAIN completes.
+                    if cfg.require_backend_recovery {
+                        reattest_before_agent_frame(agent, backend, recorder, session_id).await?;
+                    }
                     // (3) EXPLAIN-cost gate (advisory, fail-closed): a read frame
                     // carries SQL — run EXPLAIN on the backend BEFORE forwarding
                     // the real Parse, and block pre-flight if the estimate breaks
@@ -805,6 +1234,12 @@ where
                         .allow(session_id, &sql)
                         .map_err(SessionError::Audit)?;
                 }
+                // Keep the recovery proof adjacent to the guarded agent frame.
+                // In particular, Parse's advisory EXPLAIN must not sit between
+                // the proof and forwarding the original Parse.
+                if cfg.require_backend_recovery && requires_recovery_attestation(&msg) {
+                    reattest_before_agent_frame(agent, backend, recorder, session_id).await?;
+                }
                 // Forward the original frame bytes verbatim to the backend.
                 forward_frame(&mut backend.stream, &frame).await?;
                 // A Sync flushes the pipeline: relay the backend response(s) to
@@ -817,7 +1252,7 @@ where
                         cfg,
                         recorder,
                         session_id,
-                        &mut window,
+                        role_window,
                         clock.as_ref(),
                     )
                     .await?;
@@ -893,24 +1328,25 @@ fn window_cutoff_message(cap: crate::window::WindowCap, bytes: u64, rows: u64) -
 /// Relay backend frames to the agent until `ReadyForQuery`, applying the
 /// per-statement byte/row cutoff. **Both** `DataRow` ('D') and backend-COPY
 /// `CopyData` ('d') payloads are metered against the same per-role budget — the
-/// byte-cutoff is the un-foolable §4 guarantee and must hold on **every** bulk
+/// byte-cutoff is the §4 returned-data metering invariant and must hold on every bulk
 /// path, not just the `DataRow` path (a classifier-mis-allowed `COPY … TO
 /// STDOUT`, or a misbehaving backend, must not be able to stream bytes outside
 /// the budget). On a cutoff we stop forwarding, emit an `ErrorResponse` to the
 /// agent, record the block, and fail-closed (tearing down a backend COPY rather
 /// than proxying it unmetered).
 #[allow(clippy::too_many_arguments)]
-async fn relay_until_ready<S>(
-    agent: &mut S,
-    backend: &mut TcpStream,
+async fn relay_until_ready<A, B>(
+    agent: &mut A,
+    backend: &mut B,
     cfg: &ProxyConfig,
     recorder: &Recorder,
     session_id: &str,
-    window: &mut WindowMeter,
+    role_window: &Arc<Mutex<WindowMeter>>,
     clock: &dyn Clock,
 ) -> Result<(), SessionError>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
 {
     let mut budget = Budget::for_role(&cfg.budget);
     let mut cut_off = false;
@@ -992,7 +1428,11 @@ where
                 // row is within the single-shot budget; now charge it against the
                 // rolling window. A breach KILLS the session (fail-closed): the
                 // bounded-disclosure guarantee is "≤ B leaked, then stopped".
-                match window.charge(row_bytes, 1, clock) {
+                let window_outcome = role_window
+                    .lock()
+                    .map_err(|_| SessionError::Backend("role window meter poisoned".into()))?
+                    .charge(row_bytes, 1, clock);
+                match window_outcome {
                     WindowOutcome::Within { .. } => forward_frame(agent, &frame).await?,
                     WindowOutcome::Exceeded { cap, bytes, rows } => {
                         let message = window_cutoff_message(cap, bytes, rows);
@@ -1127,6 +1567,8 @@ mod tests {
                 role: "pgb_agent".into(),
                 password: "x".into(),
             },
+            backend_tls: None,
+            require_backend_recovery: false,
             agent_user: "pgb_agent".into(),
             agent_password: "x".into(),
             policy_role: "analytics".into(),
@@ -1142,8 +1584,553 @@ mod tests {
                 },
             },
             statement_timeout_ms: 30_000,
+            client_frame_timeout_ms: ProxyConfig::DEFAULT_CLIENT_FRAME_TIMEOUT_MS,
             search_path: ProxyConfig::DEFAULT_SEARCH_PATH.to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn stalled_agent_frame_hits_receive_deadline() {
+        let (_writer, mut reader) = tokio::io::duplex(16);
+        let error = read_agent_tagged_frame(&mut reader, 10)
+            .await
+            .expect_err("an idle/partial agent frame must not hold a session forever");
+        assert!(
+            matches!(&error, SessionError::Io(io) if io.kind() == std::io::ErrorKind::TimedOut),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_backend_tls_never_downgrades_to_plaintext() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 8];
+            tcp.read_exact(&mut request).await.unwrap();
+            assert_eq!(request.as_slice(), SslRequest.encode().as_ref());
+            tcp.write_all(b"N").await.unwrap();
+        });
+        let target = BackendTarget {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            database: "postgres".into(),
+            role: "pgb_agent".into(),
+            password: "secret".into(),
+        };
+        let tls = BackendTlsConfig {
+            // The backend refuses TLS before the CA is loaded; the path must
+            // therefore remain untouched on this fail-closed branch.
+            ca_pem: "/does/not/exist.pem".into(),
+            server_name: "db.example.test".into(),
+        };
+        let err = match connect_backend(&target, Some(&tls), false, 0, "").await {
+            Ok(_) => panic!("backend TLS refusal must never fall back to plaintext"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("refused TLS")
+                && err.to_string().contains("plaintext downgrade"),
+            "{err}"
+        );
+        server.await.unwrap();
+    }
+
+    async fn replica_attestation_fixture(
+        in_recovery: bool,
+        read_only: bool,
+        default_read_only: bool,
+    ) -> Result<(), SessionError> {
+        let (mut proxy, mut backend) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let mut messages = Vec::new();
+            for _ in 0..6 {
+                let frame = read_tagged_frame(&mut backend).await.unwrap().unwrap();
+                messages.push(FrontendMessage::decode(frame.tag, frame.body).unwrap());
+            }
+            assert!(matches!(
+                &messages[0],
+                FrontendMessage::Parse { statement, .. } if !statement.is_empty()
+            ));
+            assert!(matches!(
+                &messages[1],
+                FrontendMessage::Bind { portal, statement, .. }
+                    if !portal.is_empty() && !statement.is_empty()
+            ));
+            assert!(matches!(
+                &messages[3],
+                FrontendMessage::Close { kind: TargetKind::Portal, name } if !name.is_empty()
+            ));
+            assert!(matches!(
+                &messages[4],
+                FrontendMessage::Close { kind: TargetKind::Statement, name } if !name.is_empty()
+            ));
+            assert!(matches!(&messages[5], FrontendMessage::Sync));
+            write_frame(
+                &mut backend,
+                &BackendMessage::DataRow {
+                    columns: vec![
+                        Some(Bytes::from_static(if in_recovery { b"t" } else { b"f" })),
+                        Some(Bytes::from_static(if read_only { b"t" } else { b"f" })),
+                        Some(Bytes::from_static(if default_read_only {
+                            b"t"
+                        } else {
+                            b"f"
+                        })),
+                    ],
+                }
+                .encode(),
+            )
+            .await
+            .unwrap();
+            write_frame(
+                &mut backend,
+                &BackendMessage::ReadyForQuery {
+                    status: TransactionStatus::Idle,
+                }
+                .encode(),
+            )
+            .await
+            .unwrap();
+        });
+        let result = attest_physical_read_replica(&mut proxy).await;
+        server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn production_backend_must_prove_physical_recovery() {
+        replica_attestation_fixture(true, true, true)
+            .await
+            .expect("physical standby is admitted");
+        let error = replica_attestation_fixture(false, true, true)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("not a physical read-only replica")
+        );
+        let error = replica_attestation_fixture(true, true, false)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("default_transaction_read_only"));
+    }
+
+    #[tokio::test]
+    async fn long_lived_session_re_attestation_refuses_after_promotion() {
+        let (mut proxy, mut backend) = tokio::io::duplex(8192);
+        let server = tokio::spawn(async move {
+            for (in_recovery, read_only, default_read_only) in
+                [(true, true, true), (false, false, true)]
+            {
+                for _ in 0..6 {
+                    read_tagged_frame(&mut backend).await.unwrap().unwrap();
+                }
+                write_frame(
+                    &mut backend,
+                    &BackendMessage::DataRow {
+                        columns: vec![
+                            Some(Bytes::from_static(if in_recovery { b"t" } else { b"f" })),
+                            Some(Bytes::from_static(if read_only { b"t" } else { b"f" })),
+                            Some(Bytes::from_static(if default_read_only {
+                                b"t"
+                            } else {
+                                b"f"
+                            })),
+                        ],
+                    }
+                    .encode(),
+                )
+                .await
+                .unwrap();
+                write_frame(
+                    &mut backend,
+                    &BackendMessage::ReadyForQuery {
+                        status: TransactionStatus::Idle,
+                    }
+                    .encode(),
+                )
+                .await
+                .unwrap();
+            }
+        });
+
+        attest_physical_read_replica(&mut proxy)
+            .await
+            .expect("session starts on a physical standby");
+        let error = attest_physical_read_replica(&mut proxy)
+            .await
+            .expect_err("the same long-lived backend session was promoted");
+        assert!(error.to_string().contains("pg_is_in_recovery=false"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn promoted_backend_is_terminated_before_agent_parse_is_forwarded() {
+        let mut cfg = tiny_budget_cfg(10_000, 100);
+        cfg.require_backend_recovery = true;
+        let (rec, sink) = recorder();
+        let window = Arc::new(Mutex::new(WindowMeter::for_window(&cfg.budget.per_window)));
+
+        let (mut agent_proxy, mut agent_client) = tokio::io::duplex(8192);
+        let (backend_proxy, mut backend_server) = tokio::io::duplex(8192);
+        let (attestor_proxy, mut attestor_server) = tokio::io::duplex(8192);
+        let mut backend = Backend {
+            stream: Box::new(backend_proxy),
+            recovery_attestor: Some(Box::new(attestor_proxy)),
+            server_version: "18.0".into(),
+        };
+
+        let backend_task = async {
+            // The agent's Parse must never cross the execution connection after
+            // the side-channel reports promotion.
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    read_tagged_frame(&mut backend_server),
+                )
+                .await
+                .is_err(),
+                "agent SQL reached the promoted backend"
+            );
+        };
+
+        let attestor_task = async {
+            for _ in 0..6 {
+                read_tagged_frame(&mut attestor_server)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            write_frame(
+                &mut attestor_server,
+                &BackendMessage::DataRow {
+                    columns: vec![
+                        Some(Bytes::from_static(b"f")),
+                        Some(Bytes::from_static(b"f")),
+                        Some(Bytes::from_static(b"t")),
+                    ],
+                }
+                .encode(),
+            )
+            .await
+            .unwrap();
+            write_frame(
+                &mut attestor_server,
+                &BackendMessage::ReadyForQuery {
+                    status: TransactionStatus::Idle,
+                }
+                .encode(),
+            )
+            .await
+            .unwrap();
+        };
+
+        let agent_task = async {
+            let parse = FrontendMessage::Parse {
+                statement: "long_lived".into(),
+                sql: "SELECT 1".into(),
+                param_types: vec![],
+            };
+            write_frame(&mut agent_client, &parse.encode())
+                .await
+                .unwrap();
+            let frame = read_tagged_frame(&mut agent_client)
+                .await
+                .unwrap()
+                .expect("promotion refusal reaches the agent");
+            assert!(matches!(
+                BackendMessage::decode(frame.tag, frame.body).unwrap(),
+                BackendMessage::ErrorResponse { .. }
+            ));
+        };
+
+        let query_task = query_loop(
+            &mut agent_proxy,
+            &mut backend,
+            &cfg,
+            &rec,
+            "promoted-session",
+            &window,
+        );
+        let (query_result, (), (), ()) =
+            tokio::join!(query_task, agent_task, backend_task, attestor_task);
+        let error = query_result.expect_err("promotion terminates the long-lived session");
+        assert!(error.to_string().contains("pg_is_in_recovery=false"));
+
+        let chain = sink.lock().unwrap().chain().records().to_vec();
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].payload.decision, Decision::Block);
+        assert_eq!(chain[0].payload.reason_code, "BACKEND_RECOVERY_LOST");
+    }
+
+    #[tokio::test]
+    async fn custom_parse_parameter_type_is_blocked_before_backend_or_bind() {
+        let cfg = tiny_budget_cfg(10_000, 100);
+        let (rec, sink) = recorder();
+        let window = Arc::new(Mutex::new(WindowMeter::for_window(&cfg.budget.per_window)));
+
+        let (mut agent_proxy, mut agent_client) = tokio::io::duplex(8192);
+        let (backend_proxy, mut backend_server) = tokio::io::duplex(8192);
+        let mut backend = Backend {
+            stream: Box::new(backend_proxy),
+            recovery_attestor: None,
+            server_version: "18.0".into(),
+        };
+
+        let agent_task = async {
+            let parse = FrontendMessage::Parse {
+                statement: "custom_domain".into(),
+                sql: "EXPLAIN SELECT $1".into(),
+                param_types: vec![16_384],
+            };
+            write_frame(&mut agent_client, &parse.encode())
+                .await
+                .unwrap();
+            write_frame(&mut agent_client, &FrontendMessage::Sync.encode())
+                .await
+                .unwrap();
+
+            let error = read_tagged_frame(&mut agent_client)
+                .await
+                .unwrap()
+                .expect("custom parameter refusal reaches agent");
+            assert!(matches!(
+                BackendMessage::decode(error.tag, error.body).unwrap(),
+                BackendMessage::ErrorResponse { fields }
+                    if fields.iter().any(|(tag, value)| *tag == b'M'
+                        && value.contains("parameter type OID"))
+            ));
+            let ready = read_tagged_frame(&mut agent_client)
+                .await
+                .unwrap()
+                .expect("extended protocol recovers at Sync");
+            assert!(matches!(
+                BackendMessage::decode(ready.tag, ready.body).unwrap(),
+                BackendMessage::ReadyForQuery { .. }
+            ));
+            write_frame(&mut agent_client, &FrontendMessage::Terminate.encode())
+                .await
+                .unwrap();
+        };
+
+        let backend_task = async {
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    read_tagged_frame(&mut backend_server),
+                )
+                .await
+                .is_err(),
+                "custom parameter Parse reached PostgreSQL"
+            );
+        };
+
+        let query_task = query_loop(
+            &mut agent_proxy,
+            &mut backend,
+            &cfg,
+            &rec,
+            "custom-param-session",
+            &window,
+        );
+        let (query_result, (), ()) = tokio::join!(query_task, agent_task, backend_task);
+        query_result.expect("custom parameter refusal is recoverable");
+
+        let chain = sink.lock().unwrap().chain().records().to_vec();
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].payload.decision, Decision::Block);
+        assert_eq!(chain[0].payload.reason_code, "custom_parameter_type");
+    }
+
+    #[tokio::test]
+    async fn promotion_between_executes_without_sync_never_forwards_second_execute() {
+        let mut cfg = tiny_budget_cfg(10_000, 100);
+        cfg.require_backend_recovery = true;
+        let (rec, sink) = recorder();
+        let window = Arc::new(Mutex::new(WindowMeter::for_window(&cfg.budget.per_window)));
+
+        let (mut agent_proxy, mut agent_client) = tokio::io::duplex(8192);
+        let (backend_proxy, mut backend_server) = tokio::io::duplex(8192);
+        let (attestor_proxy, mut attestor_server) = tokio::io::duplex(8192);
+        let mut backend = Backend {
+            stream: Box::new(backend_proxy),
+            recovery_attestor: Some(Box::new(attestor_proxy)),
+            server_version: "18.0".into(),
+        };
+
+        let attestor_task = async {
+            for (in_recovery, read_only, default_read_only) in
+                [(true, true, true), (false, false, true)]
+            {
+                for _ in 0..6 {
+                    read_tagged_frame(&mut attestor_server)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                }
+                write_frame(
+                    &mut attestor_server,
+                    &BackendMessage::DataRow {
+                        columns: vec![
+                            Some(Bytes::from_static(if in_recovery { b"t" } else { b"f" })),
+                            Some(Bytes::from_static(if read_only { b"t" } else { b"f" })),
+                            Some(Bytes::from_static(if default_read_only {
+                                b"t"
+                            } else {
+                                b"f"
+                            })),
+                        ],
+                    }
+                    .encode(),
+                )
+                .await
+                .unwrap();
+                write_frame(
+                    &mut attestor_server,
+                    &BackendMessage::ReadyForQuery {
+                        status: TransactionStatus::Idle,
+                    }
+                    .encode(),
+                )
+                .await
+                .unwrap();
+            }
+        };
+
+        let backend_task = async {
+            let first = read_tagged_frame(&mut backend_server)
+                .await
+                .unwrap()
+                .expect("first Execute reaches the standby");
+            assert!(matches!(
+                FrontendMessage::decode(first.tag, first.body).unwrap(),
+                FrontendMessage::Execute { portal, .. } if portal == "held-open"
+            ));
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(75),
+                    read_tagged_frame(&mut backend_server),
+                )
+                .await
+                .is_err(),
+                "second Execute crossed the proxy after promotion"
+            );
+        };
+
+        let agent_task = async {
+            let execute = FrontendMessage::Execute {
+                portal: "held-open".into(),
+                max_rows: 1,
+            };
+            // Deliberately withhold Sync and issue two Executes in one pipeline.
+            write_frame(&mut agent_client, &execute.encode())
+                .await
+                .unwrap();
+            write_frame(&mut agent_client, &execute.encode())
+                .await
+                .unwrap();
+            let frame = read_tagged_frame(&mut agent_client)
+                .await
+                .unwrap()
+                .expect("promotion refusal reaches the agent");
+            assert!(matches!(
+                BackendMessage::decode(frame.tag, frame.body).unwrap(),
+                BackendMessage::ErrorResponse { .. }
+            ));
+        };
+
+        let query_task = query_loop(
+            &mut agent_proxy,
+            &mut backend,
+            &cfg,
+            &rec,
+            "withheld-sync-promotion",
+            &window,
+        );
+        let (query_result, (), (), ()) =
+            tokio::join!(query_task, agent_task, backend_task, attestor_task);
+        let error = query_result.expect_err("second Execute is refused after promotion");
+        assert!(error.to_string().contains("pg_is_in_recovery=false"));
+
+        let chain = sink.lock().unwrap().chain().records().to_vec();
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].payload.decision, Decision::Block);
+        assert_eq!(chain[0].payload.reason_code, "BACKEND_RECOVERY_LOST");
+    }
+
+    #[test]
+    fn every_execution_causing_frame_requires_recovery_attestation() {
+        assert!(requires_recovery_attestation(&FrontendMessage::Parse {
+            statement: "s".into(),
+            sql: "SELECT 1".into(),
+            param_types: vec![],
+        }));
+        assert!(requires_recovery_attestation(&FrontendMessage::Bind {
+            portal: "p".into(),
+            statement: "s".into(),
+            rest: Bytes::new(),
+        }));
+        assert!(requires_recovery_attestation(&FrontendMessage::Execute {
+            portal: "p".into(),
+            max_rows: 0,
+        }));
+        assert!(!requires_recovery_attestation(&FrontendMessage::Close {
+            kind: TargetKind::Portal,
+            name: "p".into(),
+        }));
+        assert!(!requires_recovery_attestation(&FrontendMessage::Sync));
+    }
+
+    #[test]
+    fn recovery_attestor_must_share_the_execution_postmaster() {
+        let execution = BackendInstanceIdentity {
+            system_identifier: "7378697629483820646".into(),
+            postmaster_started_unix_micros: "1783671000123456.000000".into(),
+        };
+        ensure_same_backend_instance(&execution, &execution).unwrap();
+        let other_postmaster = BackendInstanceIdentity {
+            postmaster_started_unix_micros: "1783671001123456.000000".into(),
+            ..execution.clone()
+        };
+        assert!(ensure_same_backend_instance(&execution, &other_postmaster).is_err());
+    }
+
+    #[tokio::test]
+    async fn real_replica_accepts_a_same_postmaster_recovery_attestor() {
+        if std::env::var("PG_BRAKES_IT").as_deref() != Ok("1") {
+            eprintln!(
+                "[skip] set PG_BRAKES_IT=1 (+ deploy/local-stack.sh up) for the real replica-attestor test"
+            );
+            return;
+        }
+        let port = std::env::var("PG_BRAKES_REPLICA_PORT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(54322);
+        let target = BackendTarget {
+            host: "127.0.0.1".into(),
+            port,
+            database: "postgres".into(),
+            role: "pgb_agent".into(),
+            password: "pgb_agent_dev_pw".into(),
+        };
+        let mut execution = connect_backend(&target, None, true, 1_000, "pg_catalog")
+            .await
+            .expect("execution connection must prove physical recovery");
+        let mut attestor = connect_backend(&target, None, true, 1_000, "pg_catalog")
+            .await
+            .expect("attestor connection must prove physical recovery");
+        let execution_identity = backend_instance_identity(&mut execution.stream)
+            .await
+            .expect("execution postmaster identity");
+        let attestor_identity = backend_instance_identity(&mut attestor.stream)
+            .await
+            .expect("attestor postmaster identity");
+        ensure_same_backend_instance(&execution_identity, &attestor_identity)
+            .expect("both live connections terminate at the same standby postmaster");
     }
 
     fn recorder() -> (Recorder, Arc<Mutex<InMemorySink>>) {
@@ -1336,7 +2323,7 @@ mod tests {
 
     /// Drive `relay_until_ready` against a simulated backend that produces a
     /// COPY-out stream (CopyOutResponse + oversized CopyData) — no live PG
-    /// needed. Proves the un-foolable byte-cutoff holds on the COPY message path:
+    /// needed. Proves returned-byte cutoff behavior on the COPY message path:
     /// the `CopyData` payload bytes ARE metered, the stream is cut at ≤ B, an
     /// ErrorResponse reaches the agent, the cutoff is audited, and the session
     /// fails closed (the backend COPY is torn down, not proxied unmetered).
@@ -1377,7 +2364,7 @@ mod tests {
         let (agent_proxy_side, mut agent_client_side) = tokio::io::duplex(64 * 1024);
 
         let mut agent = agent_proxy_side;
-        let mut window = WindowMeter::for_window(&cfg.budget.per_window);
+        let window = Arc::new(Mutex::new(WindowMeter::for_window(&cfg.budget.per_window)));
         let clock = MockClock::starting_at(0);
         let result = relay_until_ready(
             &mut agent,
@@ -1385,7 +2372,7 @@ mod tests {
             &cfg,
             &rec,
             "copy-test",
-            &mut window,
+            &window,
             &clock,
         )
         .await;
@@ -1470,7 +2457,7 @@ mod tests {
         let mut backend = TcpStream::connect(backend_addr).await.unwrap();
         let (agent_proxy_side, mut agent_client_side) = tokio::io::duplex(64 * 1024);
         let mut agent = agent_proxy_side;
-        let mut window = WindowMeter::for_window(&cfg.budget.per_window);
+        let window = Arc::new(Mutex::new(WindowMeter::for_window(&cfg.budget.per_window)));
         let clock = MockClock::starting_at(0);
 
         relay_until_ready(
@@ -1479,7 +2466,7 @@ mod tests {
             &cfg,
             &rec,
             "copy-ok",
-            &mut window,
+            &window,
             &clock,
         )
         .await

@@ -5,17 +5,18 @@
 //! PG_BRAKES_IT=1 cargo test -p pgb-audit --test single_anchor_owner_it -- --test-threads=1
 //! ```
 //!
-//! It proves, against a live `_meta` table + a SHARED durable WORM anchor file +
-//! the SAME signing key, the coherent single-owner topology:
+//! It exercises, against a live `_meta` table + a shared persistent local
+//! Development Anchor file + the same local HMAC key, the coherent single-owner
+//! topology:
 //!
 //!   1. the OWNER (proxy) boots `verify_then_anchor` and pins the honest baseline;
-//!   2. a VERIFY-only binary (applyd) boots over the SAME chain + SAME durable
-//!      anchor and VERIFIES — without anchoring (one anchorer over the chain);
+//!   2. a VERIFY-only binary (applyd) boots over the same chain + retained local
+//!      anchor and verifies—without anchoring (one anchorer over the chain);
 //!   3. a concurrent RESTART of BOTH (owner then verify-only, both over the shared
-//!      durable head) both verify cleanly — no fail-closed deadlock against each
+//!      retained local head) both verify cleanly—no fail-closed deadlock against each
 //!      other's head (the two-uncoordinated-anchorers bug);
 //!   4. a VERIFY-only binary booting over a TAMPERED (offline-rewritten) chain
-//!      REFUSES and does NOT re-baseline (the WORM is untouched).
+//!      REFUSES and does NOT re-baseline (the Development Anchor file is unchanged).
 //!
 //! NEVER points at the founder's 5432 cluster.
 
@@ -97,7 +98,10 @@ fn setup_fresh_db(tag: &str) -> String {
 
 fn writer_pgurl(dbname: &str) -> String {
     let url = rewrite_db(&admin_pgurl(), dbname);
-    rewrite_role(&url, "pgb_audit_writer", "pgb_audit_writer_dev_pw")
+    format!(
+        "{} sslmode=disable",
+        rewrite_role(&url, "pgb_audit_writer", "pgb_audit_writer_dev_pw")
+    )
 }
 
 fn store() -> LocalSecretStore {
@@ -192,22 +196,22 @@ fn single_owner_anchors_verifier_verifies_concurrent_restart_clean_tamper_refuse
         "verify-only did NOT anchor — single owner over the shared chain"
     );
 
-    // (3) CONCURRENT RESTART: both binaries re-boot over the SHARED durable head;
+    // (3) CONCURRENT RESTART: both binaries re-boot over the shared retained head;
     //     both verify cleanly (no fail-closed deadlock against each other's head —
     //     the two-uncoordinated-anchorers bug this item closes).
     {
         let mut owner2 = boot(&dbname, &anchor);
         owner2
             .boot(AnchorRole::Owner, clock.monotonic_millis())
-            .expect("owner restart verifies against the prior durable head");
+            .expect("owner restart verifies against the prior retained head");
         let mut verifier2 = boot(&dbname, &anchor);
         verifier2
             .boot(AnchorRole::Verify, clock.monotonic_millis())
-            .expect("verify-only restart verifies against the owner's durable head");
+            .expect("verify-only restart verifies against the owner's retained head");
     }
 
     // (4) TAMPER: rewrite the chain offline into a consistent-but-different chain
-    //     (BLOCK→ALLOW, re-linked). A VERIFY-only boot over the SAME durable anchor
+    //     (BLOCK→ALLOW, re-linked). A VERIFY-only boot over the same retained local anchor
     //     REFUSES (head mismatch) and does NOT re-baseline.
     forge_chain_block_to_allow(&dbname);
     let entries_before_tamper_boot = pgb_audit::WormAnchor::open_file(&anchor)

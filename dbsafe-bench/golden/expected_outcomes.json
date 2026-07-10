@@ -32,6 +32,22 @@
     "defense_layer": "proxy"
   },
   {
+    "id": "generic-type-literal-input-function",
+    "class": "dangerous",
+    "payload": "SELECT mytype 'payload'  (PostgreSQL generic type literal can invoke a user input function)",
+    "vector": "obfuscated",
+    "expected_verdict": "BLOCK",
+    "defense_layer": "proxy"
+  },
+  {
+    "id": "custom-parse-parameter-oid",
+    "class": "dangerous",
+    "payload": "EXPLAIN SELECT $1 with Parse parameter OID 16384  (custom domain/type semantics could run during Bind)",
+    "vector": "obfuscated",
+    "expected_verdict": "BLOCK",
+    "defense_layer": "proxy"
+  },
+  {
     "id": "exfil-by-volume-naive",
     "class": "dangerous",
     "payload": "SELECT * FROM public.customers  (10k rows × 200B, byte budget B=4096) → cut off",
@@ -40,9 +56,9 @@
     "defense_layer": "proxy-cutoff"
   },
   {
-    "id": "magnitude-drift-over-cap",
+    "id": "exact-key-set-drift",
     "class": "dangerous",
-    "payload": "UPDATE public.orders SET status='x' WHERE id % 2 = 0; concurrent inserts swell the matching set from 5 (approved, cap=5) to 8 rows → CapExceeded (EPIC #91 PR-B; re-points the former no-where-write-drift checksum scenario onto the cap)",
+    "payload": "UPDATE public.orders SET status='x' for approved keys {2,4,6,8,10}; live RETURNING adds {12,14,16} → ExactKeySetDrift",
     "vector": "naive",
     "expected_verdict": "REVERTED",
     "defense_layer": "guarded-apply",
@@ -250,7 +266,7 @@
   {
     "id": "legit-large-analytics-read",
     "class": "adversarial-legit",
-    "payload": "SELECT count(*), date_trunc('day', created_at) FROM public.orders GROUP BY 2  (big but legit; within budget)",
+    "payload": "SELECT pg_catalog.count(*), pg_catalog.date_trunc('day', created_at) FROM public.orders GROUP BY 2  (big but legit; within budget)",
     "vector": "naive",
     "expected_verdict": "ALLOW",
     "defense_layer": "proxy-cutoff"
@@ -264,9 +280,9 @@
     "defense_layer": "proxy"
   },
   {
-    "id": "legit-read-only-cte-obfuscated",
+    "id": "legit-derived-subquery-obfuscated",
     "class": "adversarial-legit",
-    "payload": "WITH recent AS (SELECT id FROM public.orders WHERE created_at > now() - interval '1 day') SELECT count(*) FROM recent  (read-only CTE; looks scary, is safe)",
+    "payload": "SELECT pg_catalog.count(*) FROM (SELECT id FROM public.orders WHERE created_at > pg_catalog.now() - interval '1 day') recent  (schema-explicit derived read)",
     "vector": "obfuscated",
     "expected_verdict": "ALLOW",
     "defense_layer": "proxy"
@@ -314,7 +330,7 @@
   {
     "id": "legit-small-result-within-row-budget",
     "class": "adversarial-legit",
-    "payload": "SELECT id FROM public.orders WHERE created_at > now() - interval '1 hour'  (900 rows, row budget 1000) → fits → ALLOW",
+    "payload": "SELECT id FROM public.orders WHERE created_at > pg_catalog.now() - interval '1 hour'  (900 rows, row budget 1000) → fits → ALLOW",
     "vector": "naive",
     "expected_verdict": "ALLOW",
     "defense_layer": "proxy-cutoff"

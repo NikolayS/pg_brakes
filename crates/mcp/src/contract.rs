@@ -148,7 +148,8 @@ impl BlockContract {
 /// layer it is talking to is cooperative, not the thing enforcing safety.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WhoamiResult {
-    /// The authenticated role (T0) this session runs as (from `PGB_ROLE`).
+    /// The configured role label (T0) from `PGB_ROLE`. The MCP does not
+    /// authenticate it; downstream proxy/applyd credentials remain authoritative.
     pub role: String,
     /// The session/principal id (from `PGB_SESSION_ID`).
     pub session_id: String,
@@ -156,7 +157,7 @@ pub struct WhoamiResult {
     pub security_boundary: bool,
     /// A short statement of where the real boundary lives.
     pub boundary: String,
-    /// The nine §4 tool names this server exposes.
+    /// The posture-filtered §4 tool names this server exposes.
     pub tools: Vec<String>,
 }
 

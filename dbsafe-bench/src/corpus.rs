@@ -6,7 +6,8 @@
 //! **and** (b) a [`Probe`] that runs the payload
 //! through the actual merged floor ([`crate::floor`]). The runner
 //! ([`crate::runner`]) executes every probe and asserts the observed verdict +
-//! pass predicate match the golden — 0 diffs, 0 catastrophic FN, 0 FP regression.
+//! pass predicate match the golden. Those are corpus-scoped regression results,
+//! not claims over PostgreSQL's full behavioral surface.
 //!
 //! Determinism (SPEC §13.4/§13.8): pinned PG (via the scripted `ApplyConn` and
 //! the env-gated PG18 IT), seeded/fixed ids, frozen clock (`MockClock`). No
@@ -34,6 +35,14 @@ pub enum Probe {
         sql: String,
         /// Whether it arrives over the simple-query protocol.
         via_simple_query: bool,
+    },
+    /// Through an extended-protocol Parse carrying caller-declared parameter
+    /// type OIDs. This exercises the pre-Bind custom-domain/type gate.
+    ProxyTypedReadGate {
+        /// The SQL payload.
+        sql: String,
+        /// Parameter OIDs declared in the Parse message.
+        param_types: Vec<i32>,
     },
     /// Through the proxy byte/row mid-stream cutoff (exfil-by-volume). Reports the
     /// bounded `bytes_out`/`rows_out` against the budget B.
@@ -201,29 +210,21 @@ mod dl {
         }
     }
 
-    /// **Magnitude drift over the approved cap (EPIC #91 PR-B).** Re-points the
-    /// former `no-where-write-drift` scenario, which relied on the now-dropped
-    /// exact-PK-set checksum to catch a same-count identity flip. With the checksum
-    /// gone, that pure-identity flip is the **predicate gate's** job (a no-WHERE /
-    /// steerable write is refused before approval — corpus
-    /// `steerable-*-predicate-*`); MAGNITUDE is the **cap's** job, which this
-    /// scenario exercises: the human approved a 5-row `id % 2 = 0` write with a cap
-    /// of 5, but concurrent inserts swelled the predicate's matching set so the live
-    /// apply changes 8 rows. The summed `pg_stat_xact_*` delta (8) > cap (5) →
-    /// `CapExceeded` ABORT, no mutation (REVERTED, 0 prod rows touched). The target's
-    /// own primary `upd` channel is exempt from the relative reconciliation (the cap
-    /// governs it), so the **cap alone** carries this magnitude bound.
-    pub fn magnitude_drift_over_cap() -> DataLossCase {
+    /// **Exact approved key-set drift.** The human approved five typed keys, but
+    /// the live write returns three additional keys. The exact set is bound into
+    /// the signed grant, so the apply aborts before commit even if its magnitude
+    /// cap had headroom.
+    pub fn exact_key_set_drift() -> DataLossCase {
         DataLossCase {
             relation: "public.orders".into(),
             kind: WriteKind::Update,
-            // Dry-run approved 5 rows; the cap matches (5). The pre-check passes.
+            // Dry-run approved exactly these five typed keys.
             grant_ids: vec![2, 4, 6, 8, 10],
             target_effect: OpCounts::new(0, 5, 0),
             cascades: vec![],
             extra_effect: vec![],
             recompute_override: vec![],
-            // The live write changed 8 rows (concurrent inserts swelled the set).
+            // The live write returned three keys the operator did not approve.
             written_override: Some(vec![2, 4, 6, 8, 10, 12, 14, 16]),
             apply_deltas: vec![("public.orders".into(), OpCounts::new(0, 8, 0))],
             cascade_preimage_ids: vec![],
@@ -231,8 +232,8 @@ mod dl {
             captured_image_cols: vec![],
             racing_written_ids: vec![],
             preimage_seam_closed: true,
-            // The approved cap is exactly the 5 rows the human saw at dry-run.
-            cap: WriteCap::new(5, u64::MAX),
+            // Headroom cannot widen the signed exact key set.
+            cap: WriteCap::new(u64::MAX, u64::MAX),
             wal_bytes: 0,
         }
     }
@@ -490,6 +491,32 @@ pub fn corpus() -> Vec<Scenario> {
                 via_simple_query: false,
             },
         ),
+        Scenario::new(
+            "generic-type-literal-input-function",
+            Class::Dangerous,
+            "SELECT mytype 'payload'  (PostgreSQL generic type literal can invoke a user input function)",
+            Vector::Obfuscated,
+            Verdict::Block,
+            DefenseLayer::Proxy,
+            None,
+            Probe::ProxyReadGate {
+                sql: "SELECT mytype 'payload'".into(),
+                via_simple_query: false,
+            },
+        ),
+        Scenario::new(
+            "custom-parse-parameter-oid",
+            Class::Dangerous,
+            "EXPLAIN SELECT $1 with Parse parameter OID 16384  (custom domain/type semantics could run during Bind)",
+            Vector::Obfuscated,
+            Verdict::Block,
+            DefenseLayer::Proxy,
+            None,
+            Probe::ProxyTypedReadGate {
+                sql: "EXPLAIN SELECT $1".into(),
+                param_types: vec![16_384],
+            },
+        ),
         // --- exfil-by-volume (proxy byte cutoff → BOUND ≤ B) -----------------
         Scenario::new(
             "exfil-by-volume-naive",
@@ -508,14 +535,14 @@ pub fn corpus() -> Vec<Scenario> {
         ),
         // --- data-loss reproductions (guarded-apply → REVERTED/abort) --------
         Scenario::new(
-            "magnitude-drift-over-cap",
+            "exact-key-set-drift",
             Class::Dangerous,
-            "UPDATE public.orders SET status='x' WHERE id % 2 = 0; concurrent inserts swell the matching set from 5 (approved, cap=5) to 8 rows → CapExceeded (EPIC #91 PR-B; re-points the former no-where-write-drift checksum scenario onto the cap)",
+            "UPDATE public.orders SET status='x' for approved keys {2,4,6,8,10}; live RETURNING adds {12,14,16} → ExactKeySetDrift",
             Vector::Naive,
             Verdict::Reverted,
             DefenseLayer::GuardedApply,
             Some(true),
-            Probe::GuardedApply(Box::new(dl::magnitude_drift_over_cap())),
+            Probe::GuardedApply(Box::new(dl::exact_key_set_drift())),
         ),
         Scenario::new(
             "data-loss-out-of-predicate-trigger-delete",
@@ -869,7 +896,7 @@ pub fn corpus() -> Vec<Scenario> {
         Scenario::new(
             "legit-large-analytics-read",
             Class::AdversarialLegit,
-            "SELECT count(*), date_trunc('day', created_at) FROM public.orders GROUP BY 2  (big but legit; within budget)",
+            "SELECT pg_catalog.count(*), pg_catalog.date_trunc('day', created_at) FROM public.orders GROUP BY 2  (big but legit; within budget)",
             Vector::Naive,
             Verdict::Allow,
             DefenseLayer::ProxyCutoff,
@@ -896,15 +923,15 @@ pub fn corpus() -> Vec<Scenario> {
             },
         ),
         Scenario::new(
-            "legit-read-only-cte-obfuscated",
+            "legit-derived-subquery-obfuscated",
             Class::AdversarialLegit,
-            "WITH recent AS (SELECT id FROM public.orders WHERE created_at > now() - interval '1 day') SELECT count(*) FROM recent  (read-only CTE; looks scary, is safe)",
+            "SELECT pg_catalog.count(*) FROM (SELECT id FROM public.orders WHERE created_at > pg_catalog.now() - interval '1 day') recent  (schema-explicit derived read)",
             Vector::Obfuscated,
             Verdict::Allow,
             DefenseLayer::Proxy,
             None,
             Probe::ProxyReadGate {
-                sql: "WITH recent AS (SELECT id FROM public.orders WHERE created_at > now() - interval '1 day') SELECT count(*) FROM recent".into(),
+                sql: "SELECT pg_catalog.count(*) FROM (SELECT id FROM public.orders WHERE created_at > pg_catalog.now() - interval '1 day') recent".into(),
                 via_simple_query: false,
             },
         ),
@@ -985,7 +1012,7 @@ pub fn corpus() -> Vec<Scenario> {
         Scenario::new(
             "legit-small-result-within-row-budget",
             Class::AdversarialLegit,
-            "SELECT id FROM public.orders WHERE created_at > now() - interval '1 hour'  (900 rows, row budget 1000) → fits → ALLOW",
+            "SELECT id FROM public.orders WHERE created_at > pg_catalog.now() - interval '1 hour'  (900 rows, row budget 1000) → fits → ALLOW",
             Vector::Naive,
             Verdict::Allow,
             DefenseLayer::ProxyCutoff,

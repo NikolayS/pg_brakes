@@ -7,29 +7,43 @@
 //! SCHEMA public CASCADE` statement-stacking block is proven here as a plain
 //! function call, then exercised end-to-end through the FE/BE loop.
 //!
-//! Two layers, both fail-closed:
+//! Two syntactic enforcement layers:
 //!
 //! 1. **Tag gate** (extended-protocol-only): a simple `Query` ('Q') or any
 //!    `Copy*` frame is **rejected** outright — this is what kills statement
 //!    stacking, because the agent can never use the only protocol path that
 //!    permits multiple statements in one message.
-//! 2. **SQL gate** (read-only): the SQL text carried by an extended-protocol
-//!    `Parse` is classified by [`pgb_pgwire::classify`]; anything not provably a
-//!    single read is **blocked**. Since M2a (#114/#115) the classifier
-//!    fail-closes on non-allowlisted function calls **and on qualified/custom
+//! 2. **SQL gate** (Recognized Read Subset): the SQL text carried by an
+//!    extended-protocol `Parse` is classified by [`pgb_pgwire::classify`];
+//!    parse errors, multiple statements, and represented constructs outside the
+//!    accepted subset are **blocked**. Since M2a (#114/#115), explicit
+//!    non-allowlisted function calls **and qualified/custom
 //!    operators, schema-qualified (non-builtin) casts, and `FOR UPDATE`/`FOR
-//!    SHARE` row-lock clauses**, so it is the **real gate** for the function-call
-//!    write class (`SELECT lo_create(…)`/`setval(…)`/`writing_fn()`,
+//!    SHARE` row-lock clauses** are denied (`SELECT lo_create(…)`/`setval(…)`/
+//!    `writing_fn()`,
 //!    `a OPERATOR(public.writeop) b`, `x::public.evil`, `… FOR UPDATE` are
-//!    Blocked here). Because M2 (#113) drops the DB-level `REVOKE … FROM PUBLIC`
-//!    for exactly this class, the WALL role is NOT the backstop here; the
-//!    independent floors that remain are `statement_timeout` + the byte/row
-//!    cutoff. The proxy audits every decision.
+//!    blocked here). PostgreSQL generic type-literal spellings that the parser
+//!    represents as single-quoted aliases are also denied. This generic AST gate
+//!    is not PostgreSQL-native semantic resolution. Because shared-database `PUBLIC` defaults may leave
+//!    execution surfaces available, the role, proxy-origin network boundary,
+//!    compatible schema/search path, and preferably a physical replica remain
+//!    load-bearing. `statement_timeout` and row/byte cutoffs bound duration and
+//!    disclosure, not external side effects. The session caller audits statement
+//!    verdicts and enforcement-boundary events; this pure classifier does not
+//!    claim universal event coverage.
+//! 3. **Parse parameter-type gate** — negative and user-created OIDs (`>=16384`)
+//!    are blocked before PostgreSQL can invoke a custom domain CHECK, input
+//!    function, or cast during Bind. OID 0 and bootstrap OIDs remain eligible.
 
 use pgb_pgwire::{
     Classification, FrontendMessage, NotReadReason, RejectReason, classify_frontend_tag,
     classify_with_reason,
 };
+
+/// PostgreSQL assigns bootstrap catalog objects OIDs below this boundary. Parse
+/// parameter types at or above it are deployment-defined catalog objects whose
+/// domain checks, input functions, or casts can execute user code during Bind.
+const FIRST_NORMAL_OBJECT_ID: i32 = 16_384;
 
 /// The gate's verdict for one frontend frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,7 +133,9 @@ impl Enforcement {
 
         // (2) SQL gate — only `Parse` carries statement text to classify.
         match msg {
-            FrontendMessage::Parse { sql, .. } => self.gate_sql(sql),
+            FrontendMessage::Parse {
+                sql, param_types, ..
+            } => self.gate_parse(sql, param_types),
             // Structural extended-protocol frames: forwarded verbatim.
             _ => GateDecision::Allow { sql: None },
         }
@@ -127,9 +143,11 @@ impl Enforcement {
 
     /// The read-only content gate for an extended-protocol statement's SQL.
     ///
-    /// Fail-closed: a parse error, statement-stacking, an empty body, or any
-    /// non-read statement is **blocked**. A single provable read is allowed —
-    /// still subject to the WALL role + cutoff + timeout downstream.
+    /// Default-deny within the recognized AST surface: a parse error,
+    /// statement-stacking, an empty body, or any represented non-read statement
+    /// is **blocked**. An accepted statement is still subject to the database
+    /// role, deployment constraints, cutoff, and timeout downstream. Acceptance
+    /// is not a PostgreSQL-native semantic proof.
     pub fn gate_sql(&self, sql: &str) -> GateDecision {
         match classify_with_reason(sql) {
             (Classification::Read, _) => GateDecision::Allow {
@@ -144,6 +162,30 @@ impl Enforcement {
                 }
             }
         }
+    }
+
+    /// Gate SQL plus the client-declared parameter type OIDs on a `Parse`.
+    ///
+    /// OID `0` lets PostgreSQL infer a type and bootstrap OIDs below 16384 are
+    /// eligible for the recognized language. Negative values and user-created
+    /// OIDs are blocked before Parse reaches PostgreSQL. Otherwise a custom
+    /// domain CHECK or type input function could run later on Bind even when the
+    /// SQL text itself is a recognized read such as `EXPLAIN SELECT $1`.
+    fn gate_parse(&self, sql: &str, param_types: &[i32]) -> GateDecision {
+        if let Some(oid) = param_types
+            .iter()
+            .copied()
+            .find(|oid| *oid < 0 || *oid >= FIRST_NORMAL_OBJECT_ID)
+        {
+            return GateDecision::Block {
+                sql: sql.to_string(),
+                code: "custom_parameter_type",
+                message: format!(
+                    "Parse parameter type OID {oid} is outside the supported bootstrap type surface"
+                ),
+            };
+        }
+        self.gate_sql(sql)
     }
 }
 
@@ -188,6 +230,14 @@ mod tests {
         }
     }
 
+    fn parse_with_types(sql: &str, param_types: Vec<i32>) -> FrontendMessage {
+        FrontendMessage::Parse {
+            statement: String::new(),
+            sql: sql.to_string(),
+            param_types,
+        }
+    }
+
     #[test]
     fn allows_a_single_select() {
         let g = Enforcement::new();
@@ -196,6 +246,26 @@ mod tests {
                 assert!(s.contains("SELECT"));
             }
             other => panic!("expected Allow, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_parameter_types_deny_user_catalog_oids_before_bind() {
+        let g = Enforcement::new();
+        for oid in [FIRST_NORMAL_OBJECT_ID, 20_000, -1] {
+            match g.gate(&parse_with_types("EXPLAIN SELECT $1", vec![oid])) {
+                GateDecision::Block { code, .. } => {
+                    assert_eq!(code, "custom_parameter_type", "OID {oid}")
+                }
+                other => panic!("expected custom parameter OID {oid} to block, got {other:?}"),
+            }
+        }
+
+        for oid in [0, 16, 23, FIRST_NORMAL_OBJECT_ID - 1] {
+            assert!(matches!(
+                g.gate(&parse_with_types("EXPLAIN SELECT $1", vec![oid])),
+                GateDecision::Allow { .. }
+            ));
         }
     }
 
@@ -317,15 +387,17 @@ mod tests {
 
     #[test]
     fn function_call_writes_are_blocked_at_the_floor_gate() {
-        // M2a (#114/#115): the read-only classifier is the REAL gate for the
-        // function-call write class — a `SELECT` is a read ONLY IF every function
-        // it references is on the curated read-safe allowlist AND it uses no
+        // M2a (#114/#115): explicit function-call, qualified/custom-operator,
+        // non-builtin-cast, and row-lock nodes are denied by this floor. Within
+        // the generic parser's represented AST, a `SELECT` is accepted only if
+        // every explicit function it references is on the curated allowlist and it uses no
         // qualified/custom operator, no schema-qualified (non-builtin) cast, and
         // no `FOR UPDATE`/`FOR SHARE` lock. These side-effecting SELECTs are
-        // Blocked at the proxy FLOOR gate (they never reach the backend). Because
-        // M2 (#113) removes the DB-level `REVOKE … FROM PUBLIC` for exactly this
-        // class, the WALL role is NOT the backstop here — the independent floors
-        // that remain are `statement_timeout` + the byte/row cutoff. Fail-closed:
+        // blocked at the proxy floor gate (they never reach the backend). This
+        // Separate classifier tests cover the generic-parser type-literal
+        // representation mismatch. The role, origin seam, current green doctor
+        // catalog assessment, schema-change controls, and preferably a replica remain
+        // load-bearing; timeout and result cutoffs do not undo external effects.
         // `lo_*` writers, sequence mutators, server-file readers, `pg_sleep`,
         // `dblink`, EVERY user/unknown/qualified `schema.fn()` (incl. a SECURITY
         // DEFINER fn), qualified/custom operators, non-builtin casts, and locks.
@@ -371,13 +443,13 @@ mod tests {
         // Allowed through the floor gate so real reads keep working.
         let g = Enforcement::new();
         for sql in [
-            "SELECT count(*) FROM public.allowed_read",
-            "SELECT max(id), min(id) FROM public.allowed_read",
-            "SELECT now()",
-            "SELECT current_setting('search_path')",
-            "SELECT jsonb_build_object('a', 1)",
-            "SELECT * FROM public.allowed_read WHERE lower(label) = 'x'",
-            "SELECT * FROM generate_series(1, 5) g",
+            "SELECT pg_catalog.count(*) FROM public.allowed_read",
+            "SELECT pg_catalog.max(id), pg_catalog.min(id) FROM public.allowed_read",
+            "SELECT pg_catalog.now()",
+            "SELECT pg_catalog.current_setting('search_path')",
+            "SELECT pg_catalog.jsonb_build_object('a', 1)",
+            "SELECT * FROM public.allowed_read WHERE pg_catalog.lower(label) = 'x'",
+            "SELECT * FROM pg_catalog.generate_series(1, 5) g",
             // #115 fix round — built-in operators, built-in casts, and a plain
             // (lock-free) read must NOT be over-blocked by the new fail-closed
             // checks; they still Allow through the floor gate.

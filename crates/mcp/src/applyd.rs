@@ -17,7 +17,7 @@
 //! process, never in this agent-facing `pgb-mcp` process (the architecture
 //! decision).
 //!
-//! ## Crash-proof loss handling (mirrors the proxy transport, the #84 lesson)
+//! ## Connection-loss handling
 //! - **Lazy-connect:** the client does NOT die if applyd is down. The first write
 //!   dials; a failed dial is a *recoverable* `APPLYD_UNAVAILABLE` block, and the
 //!   next call re-dials.
@@ -28,9 +28,8 @@
 //!   is a structurally-unreachable post-dial invariant (`Some` immediately after the
 //!   dial block sets it), not a wire-error path.
 //!
-//! The cap + self-determined-predicate gate (EPIC #91) is enforced INSIDE applyd
-//! (the exact-PK-set checksum is gone; the floor is the predicate gate + absolute
-//! `WriteCap` + reconciliation + pre-image). This client only relays applyd's
+//! The catalog-backed exact-key envelope, exact-set binding, cap, reconciliation,
+//! and recovery staging are enforced inside applyd. This client only relays applyd's
 //! recoverable error codes — `NOT_REHEARSABLE` (structural/predicate-gate refusal),
 //! `APPROVAL_REQUIRED`, `GRANT_REJECTED`, `BLAST_DRIFT` (cap-exceeded), `CONFIRM_*`
 //! — verbatim, so injection-via-data can never widen capability.

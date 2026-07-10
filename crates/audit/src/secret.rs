@@ -1,10 +1,10 @@
 //! The secret store for DSNs + the audit signing key (SPEC §3, §4 "Secrets",
 //! §10.9; issue #54, S4).
 //!
-//! The proxy/warden/core DSNs and the **audit signing key** must not live in
-//! source, config files, or on the DB host — they live behind a [`SecretStore`]
-//! seam so the dev impl can be swapped for a production secret manager (Vault /
-//! AWS Secrets Manager / cloud KMS-wrapped material) without touching callers.
+//! The [`SecretStore`] seam models named secret lookup and rotation. The shipped
+//! [`LocalSecretStore`] is an in-process Development Adapter: callers can retrieve
+//! raw bytes with [`SecretStore::get`]. It is not production custody, host
+//! separation, or proof that secrets are absent from configuration.
 //!
 //! # The seam
 //! - [`SecretStore`] — fetch a named secret, **put** a new one, and **rotate**
@@ -15,12 +15,11 @@
 //!   `BTreeMap` and **never** logs or `Debug`-prints the material (the `Debug`
 //!   impl redacts every value), so a secret cannot leak through a log line.
 //!
-//! # Key separation
-//! The store is the *only* place the audit signing-key bytes exist in the dev
-//! build, and the [`crate::kms`] capability is the *only* way to use them to
-//! sign — there is no API that returns the raw key bytes to a caller. That keeps
-//! the "audited principal cannot sign / the key is not on the DB host" property
-//! enforceable at the type level (see [`crate::kms`]).
+//! # Development limitation
+//! `Debug` output is redacted, but every process or caller holding the local
+//! store can call `get` and receive the raw secret. The local principal-label
+//! checks in [`crate::kms`] are test discipline, not authentication or production
+//! key separation.
 //!
 //! ## Production target (documented, not built here)
 //! - **DSNs:** a cloud secret manager (Vault / AWS Secrets Manager / GCP Secret
@@ -36,7 +35,7 @@ use std::collections::BTreeMap;
 
 /// The canonical secret id of the audit chain-head **signing key**. The KMS dev
 /// signer ([`crate::kms::LocalKms`]) loads its material from the store under
-/// this id; production uses the same id to address a KMS key version.
+/// this id; a future production Adapter may map it to external key metadata.
 pub const AUDIT_SIGNING_KEY_ID: &str = "audit/signing-key";
 
 /// Errors a secret store can surface. Never carries the secret *value* — only

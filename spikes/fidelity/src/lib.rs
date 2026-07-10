@@ -8,7 +8,7 @@
 //!    set / total rows equals the actual apply effect, **and any drift is caught**
 //!    by the [`pgb_core`] PK-set checksum recomputed inside the apply txn.
 //! 2. **typed-inverse restore** — the captured pre-image inverse restores a
-//!    **golden prod state** byte-for-byte for the certified op set, with the
+//!    captured throwaway-fixture baseline for the spike's operation set, with the
 //!    documented honest gaps (sequences / trigger side-effects / NOTIFY are *not*
 //!    restored).
 //!
@@ -24,7 +24,7 @@
 //! ## §10.5 binary pass criteria (the gate)
 //! - **(a)** no-drift apply: dry-run `pk_set_checksum` **==** apply-time checksum
 //!   (exact); predicted `total_rows` **==** actual (delta 0).
-//! - **(b)** typed-inverse restores the golden prod state byte-for-byte for the
+//! - **(b)** typed-inverse restores the captured fixture state for the selected
 //!   certified op set; sequences / trigger-side-effects / NOTIFY are **asserted
 //!   NOT restored** (the documented gaps).
 //! - **(c)** reject any clone whose `staleness_lsn_bytes` exceeds a configured

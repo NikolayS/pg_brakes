@@ -30,8 +30,9 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "syn
 # Structured tool I/O: the §4 block contract + the whoami result are plain JSON.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# The CANONICAL Rust read-only classifier (AST-based, fail-closed, statement-
-# stacking-proof). The MCP read tools REUSE `pgb_pgwire::classify` as the
+# The canonical Rust Recognized Read Subset classifier (generic AST,
+# default-deny for represented forms, anti-stacking). The MCP read tools REUSE
+# `pgb_pgwire::classify` as the
 # cooperative fast-path — we do NOT re-implement a classifier. The proxy enforces
 # independently (the MCP classifier is a fast-path, not the boundary).
 pgb-pgwire = { path = "../pgwire" }
@@ -57,6 +58,7 @@ rustls-pki-types = { version = "1.9", features = ["std"] }
 # crate's `PgSink`/record types — it does not re-implement the chain). The sync
 # `postgres` client runs off the tokio runtime on a blocking task.
 pgb-audit = { path = "../audit", features = ["pg"] }
+pgb-pg-client = { path = "../pg-client" }
 
 [dev-dependencies]
 # The test drives a REAL MCP client against the server over an in-process duplex

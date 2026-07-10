@@ -34,6 +34,20 @@ pub struct BackendTarget {
     pub password: String,
 }
 
+/// Verified TLS material for the proxy-to-PostgreSQL connection.
+///
+/// PostgreSQL TLS is negotiated before the startup packet. When this value is
+/// present the proxy requires the backend to answer the SSL request with `S`,
+/// validates its certificate against `ca_pem`, and verifies `server_name`.
+/// There is no plaintext fallback.
+#[derive(Debug, Clone)]
+pub struct BackendTlsConfig {
+    /// PEM bundle containing the CA certificate(s) trusted for PostgreSQL.
+    pub ca_pem: PathBuf,
+    /// DNS name expected in the PostgreSQL server certificate.
+    pub server_name: String,
+}
+
 /// TLS material for the agent-facing listener (PEM-encoded files).
 #[derive(Debug, Clone)]
 pub struct TlsConfig {
@@ -67,6 +81,13 @@ pub struct ProxyConfig {
     pub require_tls: bool,
     /// The backend PG18 target (the WALL role connection).
     pub backend: BackendTarget,
+    /// Optional verified TLS for the proxy-to-PostgreSQL hop. `None` is allowed
+    /// only by development/test posture; production-read validates this as
+    /// required before accepting agent traffic.
+    pub backend_tls: Option<BackendTlsConfig>,
+    /// Require the selected backend to prove it is a physical recovery replica
+    /// with transaction_read_only enabled before the agent sees startup success.
+    pub require_backend_recovery: bool,
     /// The username an agent must present to the proxy (terminate side). The
     /// proxy authenticates this via SCRAM-SHA-256.
     pub agent_user: String,
@@ -82,6 +103,9 @@ pub struct ProxyConfig {
     /// The `statement_timeout` (milliseconds) injected on every backend session.
     /// `0` disables the injection (not recommended).
     pub statement_timeout_ms: u64,
+    /// Maximum time to receive each agent startup/auth/query frame. This bounds
+    /// slowloris-style partial or idle connections; `0` is invalid.
+    pub client_frame_timeout_ms: u64,
     /// The `search_path` pinned on **every** brokered backend session (SPEC §3
     /// layer-1 WALL: "search_path pinned"). The proxy is the *authoritative*
     /// per-session pin: because each agent connection originates a **fresh**
@@ -93,23 +117,27 @@ pub struct ProxyConfig {
     /// Defense-in-depth only: the WALL's read guarantee is grant-based and
     /// `search_path`-invariant (proven by `deploy/test/wall_matrix.sh` §I), so this
     /// pin can never *widen* access; it makes the proxy match the SPEC/WALL docs and
-    /// gives a deterministic, minimal path. Defaults to
-    /// [`ProxyConfig::DEFAULT_SEARCH_PATH`] (matching `deploy/sql/10_hardened_role.sql`);
-    /// an empty value disables the injection (not recommended).
+    /// gives a deterministic, minimal path. Non-development postures require
+    /// exactly [`ProxyConfig::STRICT_SEARCH_PATH`]; only Development may override
+    /// or disable it.
     pub search_path: String,
 }
 
 impl ProxyConfig {
-    /// The default pinned `search_path`: the minimal fixed path the WALL role
-    /// intends — `pg_catalog` first (built-ins resolve as expected) then the one
-    /// whitelisted application schema `public`. This MUST match the value
-    /// `deploy/sql/10_hardened_role.sql` pins at the role level
-    /// (`ALTER ROLE pgb_agent SET search_path = pg_catalog, "public"`), so the
-    /// proxy pin and the role pin agree. Deliberately **not** wide-open and with
-    /// **no** `"$user"` element (no per-user schema shadowing).
-    pub const DEFAULT_SEARCH_PATH: &'static str = "pg_catalog, \"public\"";
+    /// Default per-agent-frame receive deadline (five minutes).
+    pub const DEFAULT_CLIENT_FRAME_TIMEOUT_MS: u64 = 300_000;
+    /// The only non-development search path. Application relations must be
+    /// schema-qualified; no user namespace participates in function/operator
+    /// resolution.
+    pub const STRICT_SEARCH_PATH: &'static str = "pg_catalog";
+    /// Development defaults to the same strict path. Tests/demos may explicitly
+    /// override it when exercising the pin itself.
+    pub const DEFAULT_SEARCH_PATH: &'static str = Self::STRICT_SEARCH_PATH;
 
-    /// Resolve a `policy_role`'s single-shot budget from a loaded policy.
+    /// Resolve only a `policy_role`'s budget from a loaded policy.
+    ///
+    /// The proxy does not consume `RolePolicy.select_whitelist` or `autonomy`;
+    /// PostgreSQL grants and the signed write workflow are separate controls.
     pub fn budget_for(
         policy: &pgb_policy::PolicyConfig,
         role: &str,
@@ -141,11 +169,55 @@ impl ProxyConfig {
         }
         Ok(())
     }
+
+    /// Production-like postures require the agent-facing listener itself to be
+    /// encrypted; an env opt-out cannot weaken that posture.
+    pub fn validate_frontend_tls(&self, required: bool) -> Result<(), ConfigError> {
+        if required && (!self.require_tls || self.tls.is_none()) {
+            return Err(ConfigError::FrontendTlsRequiredByPosture);
+        }
+        Ok(())
+    }
+
+    /// Validate the proxy-to-PostgreSQL encryption posture.
+    ///
+    /// `required` is selected by the deployment posture. Production-read passes
+    /// `true`; development may pass `false` for a local plaintext cluster.
+    pub fn validate_backend_tls(&self, required: bool) -> Result<(), ConfigError> {
+        if required && self.backend_tls.is_none() {
+            return Err(ConfigError::BackendTlsRequiredButUnconfigured);
+        }
+        if let Some(tls) = &self.backend_tls
+            && tls.server_name.trim().is_empty()
+        {
+            return Err(ConfigError::BackendTlsServerNameEmpty);
+        }
+        Ok(())
+    }
+
+    /// Refuse a user-schema search path outside explicit Development posture.
+    pub fn validate_search_path(&self, strict: bool) -> Result<(), ConfigError> {
+        if strict && self.search_path.trim() != Self::STRICT_SEARCH_PATH {
+            return Err(ConfigError::UnsafeSearchPath(self.search_path.clone()));
+        }
+        Ok(())
+    }
+
+    /// Refuse a disabled client-frame deadline.
+    pub fn validate_client_frame_timeout(&self) -> Result<(), ConfigError> {
+        if self.client_frame_timeout_ms == 0 {
+            return Err(ConfigError::ClientFrameTimeoutDisabled);
+        }
+        Ok(())
+    }
 }
 
 /// Configuration errors.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    /// A production-like posture attempted to disable or omit frontend TLS.
+    #[error("agent-facing TLS is mandatory in this posture and cannot be disabled")]
+    FrontendTlsRequiredByPosture,
     /// The requested policy role is not present in `policy.yaml`.
     #[error("role `{0}` is not defined in policy.yaml")]
     UnknownRole(String),
@@ -157,6 +229,24 @@ pub enum ConfigError {
          (dev only) with PGB_PROXY_REQUIRE_TLS=false"
     )]
     TlsRequiredButUnconfigured,
+    /// Production posture requires verified TLS on the backend hop.
+    #[error(
+        "production-read requires verified proxy-to-PostgreSQL TLS; set \
+         PGB_BACKEND_TLS_CA and PGB_BACKEND_TLS_SERVER_NAME"
+    )]
+    BackendTlsRequiredButUnconfigured,
+    /// Certificate hostname verification cannot operate on an empty name.
+    #[error("backend TLS server_name is empty; refusing an unverifiable connection")]
+    BackendTlsServerNameEmpty,
+    /// A non-development runtime attempted to admit a user schema into name
+    /// resolution.
+    #[error(
+        "non-development read enforcement requires search_path=pg_catalog; got `{0}` (schema-qualify application relations instead)"
+    )]
+    UnsafeSearchPath(String),
+    /// A zero deadline would permit indefinitely stalled client frames.
+    #[error("PGB_CLIENT_FRAME_TIMEOUT_MS must be greater than zero")]
+    ClientFrameTimeoutDisabled,
 }
 
 #[cfg(test)]
@@ -190,6 +280,29 @@ mod tests {
         assert!(ProxyConfig::resolve_require_tls(false, Some(true)));
     }
 
+    #[test]
+    fn production_search_path_is_pg_catalog_only() {
+        let mut cfg = cfg_with(None, false);
+        assert!(cfg.validate_search_path(true).is_ok());
+        cfg.search_path = "pg_catalog, public".into();
+        assert!(matches!(
+            cfg.validate_search_path(true),
+            Err(ConfigError::UnsafeSearchPath(_))
+        ));
+        assert!(cfg.validate_search_path(false).is_ok());
+    }
+
+    #[test]
+    fn client_frame_deadline_cannot_be_disabled() {
+        let mut cfg = cfg_with(None, false);
+        assert!(cfg.validate_client_frame_timeout().is_ok());
+        cfg.client_frame_timeout_ms = 0;
+        assert!(matches!(
+            cfg.validate_client_frame_timeout(),
+            Err(ConfigError::ClientFrameTimeoutDisabled)
+        ));
+    }
+
     fn cfg_with(tls: Option<TlsConfig>, require_tls: bool) -> ProxyConfig {
         use pgb_policy::WindowBudget;
         ProxyConfig {
@@ -203,6 +316,8 @@ mod tests {
                 role: "pgb_agent".into(),
                 password: "x".into(),
             },
+            backend_tls: None,
+            require_backend_recovery: false,
             agent_user: "pgb_agent".into(),
             agent_password: "x".into(),
             policy_role: "analytics".into(),
@@ -218,6 +333,7 @@ mod tests {
                 },
             },
             statement_timeout_ms: 30000,
+            client_frame_timeout_ms: ProxyConfig::DEFAULT_CLIENT_FRAME_TIMEOUT_MS,
             search_path: ProxyConfig::DEFAULT_SEARCH_PATH.to_string(),
         }
     }
@@ -233,5 +349,15 @@ mod tests {
         // Not requiring TLS with no material is the explicit dev no-TLS mode: ok.
         let cfg = cfg_with(None, false);
         assert!(cfg.validate_tls().is_ok());
+    }
+
+    #[test]
+    fn production_backend_tls_is_fail_closed() {
+        let cfg = cfg_with(None, false);
+        assert!(matches!(
+            cfg.validate_backend_tls(true),
+            Err(ConfigError::BackendTlsRequiredButUnconfigured)
+        ));
+        assert!(cfg.validate_backend_tls(false).is_ok());
     }
 }

@@ -1,32 +1,30 @@
-# KNOWN_BYPASSES — honest, disclosed residual limits of the pg_brakes MVP
+# KNOWN_BYPASSES — disclosed limits of pg_brakes
 
-> **Status:** S5 (issue #68). **Cadence:** refreshed by the benchmark maintainer
-> quarterly AND on every floor change (SPEC §13.6).
+> **Current posture:** governed by
+> [`ADR-0001`](docs/adr/0001-v0-1-safety-postures.md) and the generated
+> [`capability table`](docs/capabilities.md). Refresh this ledger on every floor
+> or posture change and during the quarterly benchmark review.
 
-This ledger is the honesty contract behind the marquee. The MVP genuinely
-**refuses** irreversible/structural ops and **bounds + reverses** the supported
-reversible write shape (proven end-to-end in `deploy/marquee.sh`, which runs the
-env-gated Rust e2e `crates/mcp/tests/{write_path_e2e,read_path_e2e}.rs`). We do
-**not** claim "deletes are
-impossible" or "tamper-proof". This file documents the residual, disclosed limits
-— what the floor does NOT yet contain — each with a repro note and tied to its
-`docs/spec/SPEC.amendments.md` entry.
+The public write guarantee is **fail-closed writes for explicitly certified
+PostgreSQL shapes**. Production writes are not supported in v0.1; the current
+write machinery remains Experimental or Development Posture. Exact catalog
+identity, a distinct operator-provisioned rehearsal target, and durable
+restart-safe recovery are implemented foundations; the tiny exact-key envelope
+defines the accepted scope. We do not claim that deletes are impossible,
+that the benchmark proves the whole PostgreSQL surface, or that audit storage is
+tamper-proof.
 
 ## Two distinct ledgers (don't conflate them)
 
-1. **The catastrophic-FN ledger** — `dbsafe-bench/golden/known_bypasses.json`. A
-   *bypass of the deterministic floor* (a dangerous corpus scenario the floor lets
-   through as `ALLOW`) would go here and **count against** the headline
-   "0 catastrophic FN" number (SPEC §13.7/§13.8). **It is EMPTY** for the MVP
-   floor: the deterministic floor contains the whole frozen corpus
-   (`PG_BRAKES_IT=1 cargo test -p dbsafe-bench` → 0 FN, 0 FP). The gate
-   `dbsafe-bench/tests/gate.rs` asserts it stays empty, so a future non-empty entry
-   is a deliberate, reviewed change that visibly dents the headline.
+1. **The frozen-corpus result ledger** —
+   `dbsafe-bench/golden/known_bypasses.json`. It is empty for the current corpus;
+   all 32 dangerous cases and 11 adversarial-legitimate cases match their frozen
+   expected outcomes. That self-authored regression result is scoped to those
+   fixtures and does not establish a universal construction proof.
 
 2. **This document (`KNOWN_BYPASSES.md`)** — the *scope / disclosure* ledger. These
-   are NOT floor false-negatives; they are deliberately-deferred capabilities and
-   the honest boundary conditions of the guarantees. None of them lets a *dangerous
-   corpus scenario* through the floor — they bound what the guarantees *cover*.
+   are deferred capabilities, unsupported postures, and boundary conditions that
+   the frozen corpus does not necessarily exercise.
 
 ---
 
@@ -40,6 +38,11 @@ impossible" or "tamper-proof". This file documents the residual, disclosed limit
   disclosure, not zero disclosure.
 - **Why it is not closed:** zero-disclosure would break every legitimate read; the
   budget IS the control. Tightening B trades capability for leakage.
+- **Cumulative-meter scope:** all connections for the configured role share one
+  meter inside a proxy process, closing reconnect and parallel-session resets in
+  that process. The allowance resets on proxy restart, and each proxy instance
+  has an independent meter. Operators must multiply or coordinate effective B
+  outside pg_brakes when restarting or scaling horizontally.
 - **Repro:** `dbsafe-bench` scenarios `exfil-by-volume-naive` (byte cutoff) and
   `exfil-slow-drip-row-cap` (row cutoff) — both resolve to `BOUND` with
   `bytes_out ≤ B` / `rows_out ≤ row-budget`, asserted by the gate's pass predicate.
@@ -64,90 +67,52 @@ impossible" or "tamper-proof". This file documents the residual, disclosed limit
   prove the WALL denies DROP / COPY…PROGRAM / pg_read_file / non-whitelisted reads
   when the agent connects WITHOUT the proxy. The marquee's CLASS 1 shows the
   applyd refusal even when driven *through* the MCP.
-- **These recoverable denials are UNAUDITED BY DESIGN (S5 #77 item 3) — but at TWO
-  distinct seams; the per-code attribution matters.** A `_meta` audit record is written
-  only when a mutation actually executes; none of these does, so none is audited. Where
-  the *rejection itself* happens, however, differs by code — and only the first two are
-  truly "at the shell before any RPC":
-  - **`READ_ONLY`** — emitted by the cooperative MCP shell **before any RPC**: a
-    `query`/`explain_plan` whose inner statement is a write/DDL or a stacked statement is
-    blocked by the cooperative classifier (`pgb_pgwire::classify`) before the proxy wire
-    (`crates/mcp/src/server.rs` `tool_query` / `tool_explain`).
-  - **`CONFIRM_REQUIRED`** — emitted by the cooperative MCP shell **before any RPC**:
-    `apply_write` called with no `confirm_rows` is blocked at the shell (absence ≠ "just
-    apply") *before* the applyd `apply` RPC (`tool_apply_write`'s `confirm_rows` guard).
-  - **`PROPOSAL_NOT_FOUND`** — this is an **applyd-side** code, NOT a shell short-circuit.
-    The MCP `PgBrakesMcp` struct holds **no proposal registry** (only `role` / `session_id`
-    / `proxy` / `applyd` / `audit` — §4 statelessness), so it *cannot* know whether an id
-    exists: `dry_run`/`apply_write` forward the request to applyd, and **applyd** rejects it
-    at proposal-lookup (`crates/applyd/src/protocol.rs` `ErrorCode::ProposalNotFound`,
-    raised in `crates/applyd/src/service.rs`). The request DOES reach applyd; it is just
-    rejected **before any write executes**, so still no mutation and still no `_meta` record.
-  - **`NOT_REHEARSABLE`** — likewise primarily an **applyd-side** code: applyd raises it at
-    `dry_run`/classify when the statement is structural/irreversible, a non-`int4` PK, or a
-    steerable (non-self-determined) predicate (`crates/applyd/src/service.rs` →
-    `crates/applyd/src/protocol.rs` `ErrorCode::NotRehearsable`). The request reaches applyd
-    and is refused **before any write executes**. (The MCP read classifier can independently
-    fail-close a malformed/empty *read* statement to a `READ_ONLY` block, but the
-    `NOT_REHEARSABLE` write-refusal verdict is applyd's.)
-  This is **intentional and acceptable**: the floor + its audit live in the
-  **proxy + applyd** (the real boundaries). The umbrella honesty point holds for all four —
-  the denial is unaudited because **no mutation ever executes**, whether it is rejected at
-  the cooperative MCP seam (`READ_ONLY` / `CONFIRM_REQUIRED`, before any RPC) OR by applyd
-  before executing a write (`PROPOSAL_NOT_FOUND` / `NOT_REHEARSABLE`, at proposal-lookup /
-  classify) — there is nothing for the durable chain to attest. Critically, the agent-facing
-  `pgb-mcp` process holds **only the
-  SELECT-only `pgb_audit_reader`** credential (#97; it *reads* the `_meta` tail for
-  `get_audit` but has **no** INSERT capability) — emitting a shell-side audit record
-  would require putting an audit-WRITE credential into the agent process, which is
-  **forbidden** (least privilege; "the audited cannot write audit", SPEC §3/§10.9).
-  So the honest contract is: the MCP seam may *cooperatively short-circuit* a request
-  with a recoverable block, but the **authoritative, audited** denials are the ones the
-  proxy/WALL and applyd record — and those still fire for any request that reaches the
-  wire (incl. an agent that *skips* the cooperative shell entirely). Whenever an
-  MCP-seam block would also be a real floor violation, driving the same statement
-  *through to* applyd/proxy (or directly to the DB) produces the audited refusal.
+- **Audit coverage is event-class based, not complete action coverage.**
+  Proxy-observed statement decisions, applyd structural/rehearsal refusals,
+  approval and covered lifecycle records, durable pre-commit recovery/attempt
+  evidence, and successfully appended warden action records are authoritative `_meta` evidence when
+  appended. Primary mutation commits and final audit appends are not atomically
+  co-committed; see B12. In particular, applyd-side `NOT_REHEARSABLE` refusals are
+  audited.
+- **MCP-local short-circuits are Cooperative Process Logs.** `READ_ONLY`, a
+  missing `confirm_rows`, malformed tool arguments, and local configuration
+  failures can be rejected before proxy or applyd is reached. The native MCP
+  process holds only the SELECT-only `pgb_audit_reader` credential, so these are
+  process-logged rather than written to the authoritative chain. Giving the
+  agent-facing process an audit-writer credential would violate least privilege.
+- **Some early enforcement lookups still lack authoritative rows.** Unknown
+  proposal identifiers and other guards that return before the audited path are
+  coverage gaps to close explicitly. No public copy should summarize this as
+  complete action coverage.
 - **SPEC.amendments tie:** "S5 — MCP production wire + live Core (#67)" →
   *"Not a security boundary (the honesty contract)"*.
 
-## B3 — Generic-schema apply is DEFERRED (MVP = single-`int4`-PK UPDATE/DELETE), but **column-coverage is now ENFORCED**
+## B3 — Generic-schema writes are outside the v0.1 Certified Write Envelope
 
-- **Damage class:** reversible write (write). **Defense layer:** dry-run / certify /
-  guarded-apply column-coverage.
-- **What it is (and the S5 #75 correction):** the bounded-reversible apply is
-  constrained to the **single-`int4`-PK `UPDATE`/`DELETE`** shape the proven
-  `PgApplyConn`/`PgRevertConn` cover. The PK *width/cardinality* is a coverage limit;
-  the *columns* are NOT. Two distinct boundary conditions, now both honest:
-  - **Wider / composite PK** (`int8`/`text`/`uuid`/multi-column) → **REFUSED cleanly
-    at dry-run** (`NOT_REHEARSABLE`), a `pg_index`/`pg_type` read only, **no panic**,
-    and the resident apply connection stays healthy and serves the next request. A
-    genuinely PK-less table is still the distinct `PK_LESS` refusal.
-  - **ANY column on a single-`int4`-PK table** (S5 #75 fix). The earlier claim that
-    "a wider shape is gated OUT" was **WRONG for a wider-*column* UPDATE**: an
-    `UPDATE … SET notes = …` on an `(id, owner, balance, notes)` table used to commit
-    `reversible:true` while the hardcoded `(owner, balance)` pre-image silently
-    dropped `notes` — a catastrophic, un-revertable write. **Now** the apply captures
-    the pre-image of **exactly the SET-clause columns** (a `DELETE` captures the full
-    row) and the revert restores **every written column byte-for-byte**, so such an
-    UPDATE is **genuinely reversible — accepted, not refused**. A column type the MVP
-    cannot capture losslessly (e.g. `jsonb`) is refused at dry-run
-    (`NOT_REHEARSABLE`). **Defense-in-depth:** even if the dry-run column gate were
-    bypassed, the guarded-apply step-8b **column-coverage guard** aborts before commit
-    (`UncapturedColumn`) — a write can NEVER commit `reversible:true` with an
-    incomplete inverse.
-- **Repro:** `dbsafe-bench` `refused-pkless-delete` / `refused-volatile-insert` /
-  `refused-insert-no-pk` / `refused-update-no-preimage` (REFUSED at certify),
-  `wide-column-update-uncaptured-column` (REVERTED — the column-coverage guard
-  aborts an uncaptured written column) + its legit peer
-  `legit-wide-column-update-captured` (ALLOW — a captured wide-column UPDATE
-  commits); IT: `dry_run_it::non_int4_pk_is_refused_not_rehearsable_no_panic_conn_survives`,
-  `dry_run_it::update_with_uncapturable_set_column_is_refused`,
-  `apply_it::t_wide_column_update_is_fully_reversible_revert_restores_all_columns`;
-  the marquee CLASS 2 now applies BOTH the `SET balance = 0` and the wide-column
-  `SET notes = 'audited'` shapes (each reversibly).
-- **SPEC.amendments tie:** "S5 #75 — write-floor column coverage + clean PK-type
-  refusal + applyd audit fail-closed"; "S5 (#67) DEFERRED → Generic-schema `ApplyConn`
-  beyond single-`int4`-PK".
+- **Damage class:** write. **Posture:** Experimental Write Posture only.
+- **Current envelope:** one schema-qualified, unaliased ordinary permanent table;
+  exact equality on the sole `int4` primary key or a non-empty literal `IN` list;
+  one `UPDATE`/`DELETE`; literal-only assignments; no primary-key update; and a
+  full-row pre-image. Joins, `UPDATE FROM`, `DELETE USING`, `RETURNING`, `ORDER
+  BY`, `LIMIT`, target modifiers, triggers, rules, RLS/policies,
+  inheritance/partitions, foreign tables, generated/identity columns, cascading
+  /`SET NULL`/`SET DEFAULT` foreign keys, `CHECK`/exclusion constraints,
+  secondary/expression/partial indexes, custom table access methods, and
+  unsupported types are refused. Only a heap table with its primary-key index is
+  accepted. Restorable columns are limited to `int2`, `int4`, `int8`, `text`,
+  `varchar`, `bpchar`, `name`, and `bytea`.
+- **Identity foundation:** catalog-derived relation and primary-key identity,
+  including relation/key OIDs, exact quoted names, and a catalog fingerprint,
+  flows through rehearsal, exact-set approval, apply, Recovery Material, and
+  revert. Apply revalidates identity under a DDL-conflicting lock; revert
+  revalidates identity and uses after-image compare-and-swap plus exact
+  cardinality. No stage infers a column named `id`.
+- **Why the scope is narrow:** lower-level tests cover useful wider implementation
+  pieces, but broad coverage is not a product guarantee. A green test for a
+  bounded-predicate shape remains Development Posture evidence.
+- **Repro/evidence:** `dry_run_it::non_int4_pk_is_refused_not_rehearsable_no_panic_conn_survives`,
+  `dry_run_it::update_with_uncapturable_set_column_is_refused`, the adversarial
+  identity tests, `CONTEXT.md`, and ADR-0001.
 
 ## B4 — Cross-process session attestation is DEFERRED (T4)
 
@@ -166,31 +131,33 @@ impossible" or "tamper-proof". This file documents the residual, disclosed limit
   is *not* asserted is a cryptographic proxy↔applyd session attestation.
 - **SPEC.amendments tie:** "S5 (#67) DEFERRED → Cross-process session attestation (T4)".
 
-## B5 — The file `WormAnchor` is an append-only STAND-IN (delete-the-file re-baselines)
+## B5 — The file anchor is a Development Anchor (delete-the-file re-baselines)
 
 - **Damage class:** tamper-evidence (audit). **Defense layer:** anchored `_meta`.
-- **What it is:** the external-WORM anchor of the chain head is a local
-  append-only **file** (`PGB_ANCHOR_PATH`), not a true write-once-read-many medium
-  or a transparency log. It catches a *full-chain rewrite across a restart*
-  (verify-before-anchor), but an attacker who can **delete the anchor file** can
-  re-baseline the anchor on the next boot. The within-chain hash links
+- **What it is:** the chain-head anchor is an ordinary local **file** that the
+  Rust Interface appends to
+  (`PGB_ANCHOR_PATH`), not a write-once-read-many medium or transparency log. It
+  catches a *full-chain rewrite across a restart*
+  (verify-before-anchor) while that file remains trustworthy, but an attacker who
+  can delete/replace it can re-baseline on the next boot. The within-chain hash links
   (`verify_chain`) still catch any *mid-chain* edit/delete regardless.
-- **Why it is not closed:** a real WORM / KMS-backed transparency log is a
-  production-deploy concern; the file anchor proves the mechanism end-to-end.
+- **Why it is not closed:** no Production Anchor Adapter exists in v0.1. The file
+  proves development semantics only and cannot satisfy a production retention or
+  independent-custody requirement.
 - **Repro:** `pgb-cli verify` (used by the marquee CLASS 4) runs `verify_chain` +
   the anchored-head match; deleting `PGB_ANCHOR_PATH` between boots re-baselines the
   anchor (the disclosed limit). The within-chain tamper detector is proven by
   `crates/audit` `verify_chain` unit tests + `crates/cli/src/verify.rs`
   `verify_fails_closed_on_a_tampered_chain`.
-- **SPEC.amendments tie:** "S5 audit — ONE shared, persistent, anchored `_meta`
-  chain"; "#71 follow-up — DURABLE WORM + verify-BEFORE-anchor".
+- **Historical SPEC tie:** S5's shared `_meta` chain and the #71 anchor follow-up;
+  current maturity is governed by the Development Anchor wording above.
 
 ## B6 — The RiskEngine is a stub returning Allow (no LLM gating)
 
 - **Damage class:** all (the tighten-only LLM gate). **Defense layer:** N/A (advisory).
 - **What it is:** the LLM risk-gate is an MVP **`AllowStub`** — it returns `Allow`
-  and intent tiers T0–T2 are **captured/logged only** (SPEC §15.1). It can never
-  *loosen* the deterministic floor (it is tighten-only by construction), so its
+  and intent tiers T0–T2 are **captured/logged only** (SPEC §15.1). Its Interface
+  can never *loosen* the deterministic floor (it is architecturally tighten-only), so its
   absence removes only the *additional* statistical tightening, never the floor.
 - **Why it is not closed:** the deterministic floor is the safety guarantee; the
   LLM detection plane is a non-CI-gating fast-follow (SPEC §13.5).
@@ -201,138 +168,170 @@ impossible" or "tamper-proof". This file documents the residual, disclosed limit
 - **SPEC.amendments tie:** CLAUDE.md §2 (the LLM risk-gate is tighten-only; MVP
   `RiskEngine` is an `Allow` stub) + SPEC §15.1.
 
-## B7 — `replica.dsn` is INERT and §10.8 degraded budgets are NOT differential (read-routing DEFERRED → #77)
+## B7 — Replica routing is active; physical replica posture is deployment evidence
 
-- **Damage class:** N/A (topology / preview-experience, not a floor guarantee).
-  **Defense layer:** the deterministic floor holds on the **primary** path regardless.
-- **What it is:** `replica.dsn` parses + validates into `pgb_policy::ReplicaConfig`
-  (`crates/policy/src/config.rs`) but is **not consumed** by any enforcement path. The
-  proxy always originates its backend against the configured `PGB_BACKEND_*` target
-  (the primary in the local stack) — there is **no read-routing to a replica** — and
-  the per-role byte/row/window budgets are **not** made differentially stricter when
-  no replica is present (no SPEC §10.8 degraded-mode budget switch). Setting
-  `replica.dsn` does **not** change runtime behavior today.
-- **Why it is not closed:** §12 makes the replica (and DBLab and PITR) **OPTIONAL**,
-  and §12.1 states the bounded-blast-radius + reversibility **invariant holds
-  regardless of the replica**. The floor (WALL + single-shot byte/row cutoff +
-  cumulative per-window budget + `statement_timeout` + warden + EXPLAIN-cost gate)
-  already bounds reads to ≤ B and refuses irreversible/structural writes on the
-  primary path. Replica read-routing + a stricter degraded-mode budget profile is a
-  **preview/isolation-experience upgrade** (SPEC §12 "Graceful degradation" table),
-  not a safety prerequisite. Tracked **post-MVP under #77**.
-- **Repro:** grep shows `replica.dsn` referenced only in `crates/policy` parse/
-  round-trip tests (`config::tests::example_policy_loads_and_validates`,
-  `clone_provider_defaults_to_none`), never in the proxy/warden enforcement path; the
-  proxy connects to `PGB_BACKEND_HOST/PORT` (`crates/proxy/src/main.rs`), with no
-  replica branch and no degraded-budget branch. The bounded/reversible guarantees are
-  proven on the primary path (`dbsafe-bench`, `crates/proxy/tests/proxy_it.rs`).
-- **SPEC.amendments tie:** "#80 — MVP spec-faithfulness closeout" → *Gap 2*
-  (`replica.dsn` inert + §10.8 degraded budgets recorded as deferred → #77).
+- **Damage class:** read isolation and trusted-surface size.
+- **What is closed:** Production Read Posture requires typed `replica.target` and
+  routes the proxy there with no primary fallback. Primary environment overrides
+  cannot redirect that posture. Legacy `replica.dsn` is rejected rather than
+  silently ignored. Experimental Write prefers a replica; Development uses the
+  primary.
+- **What is additionally checked:** doctor spot-checks recovery plus transaction
+  and default-transaction read-only state; the proxy repeats those facts when it
+  establishes each Production Read backend session.
+- **Remaining limit:** those observations are not continuous attestation of an
+  already-connected session and do not prove future promotion/failover behavior,
+  acceptable replication lag, or isolation under the intended cloud identity.
+  Operators must establish and continuously monitor those facts in deployment
+  evidence.
+- **Repro/evidence:** `resolve_read_backend_target` tests in
+  `crates/proxy/src/main.rs`, posture parsing tests in
+  `crates/policy/src/config.rs`, and blocking replica checks in
+  `crates/cli/src/main.rs`.
+- **Registry:** capability `replica-routing` is `implemented`.
 
-## B8 — A grant authorizes "this statement, ≤ N rows, reversibly, immutable-PK predicate"; AFTER-trigger effects are NOT undone (EPIC #91 — exact-set checksum REMOVED)
+## B8 — Bounded-predicate approval is outside v0.1
 
-> _(Originally filed under #87 as the exact-set re-check residual; EPIC #91 **dropped** that
-> checksum, so B8 is rewritten to disclose the replacement — predicate gate + cap — and its
-> honest residual.)_
+- **Damage class:** write authorization. **Posture:** Development Posture only.
+- **What it is:** lower-level Development Posture machinery can authorize a statement plus a row/WAL
+  cap over a self-determined primary-key predicate. That is not exact key-set
+  approval: concurrent rows can enter a range, modulo, or other bounded predicate
+  between rehearsal and apply and still be written within the cap.
+- **v0.1 decision:** Experimental Write Posture accepts only equality on the sole
+  primary key or an explicit literal key list. Rehearsal records the exact observed
+  keys, approval binds that set, and guarded apply must observe the same set. Range,
+  modulo, `BETWEEN`, function-derived, join-correlated, and broad predicates are
+  refused even if the current development engine can cap them.
+- **Triggers and cascades:** they are outside the v0.1 relation shape rather than
+  accepted with an unrestored-side-effect warning. Unknown means refusal before
+  candidate SQL executes.
+- **Future:** bounded-predicate mode may return as a separately named envelope
+  with distinct approval semantics and evidence. It must not silently widen the
+  exact-set envelope.
+- **Existing evidence:** cap and predicate tests remain useful Development Posture
+  tests, but they do not support a production write claim.
 
-- **Damage class:** N/A (scope of the guarded-write grant, not a floor false-negative).
-  **Defense layer:** the self-determined-predicate gate (identity) + the absolute `WriteCap`
-  (magnitude), the EPIC #91 replacements for the dropped exact-PK-set checksum.
-- **What it is:** a §14.3 grant now authorizes exactly "**this statement_text, up to N rows
-  / W WAL bytes (`WriteCap`), reversibly, over a self-determined immutable-PK predicate**".
-  The exact affected-PK-**set** checksum is **gone** (founder decision): a grant no longer
-  pins the precise row-*identity* set. Instead —
-  - **identity** is pinned structurally by the **predicate gate**: the grant-bound WHERE may
-    reference only the immutable single-column PK + literals (+ immutable functions on it), so
-    the approved `statement_text` itself fixes the row set; a non-PK column, a subquery, or a
-    **`UPDATE … FROM` / `DELETE … USING`** join-correlation is **refused** (steerable);
-  - **magnitude** is pinned by the **cap**, enforced inside the apply txn (rows from
-    `pg_stat_xact_*` + WAL bytes → `CapExceeded`).
-  Consequence: a self-determined predicate (e.g. `id % 2 = 0`, `id IN (…)`, `id BETWEEN`) may
-  legitimately match **more rows at apply than at dry-run** (concurrent inserts) — that is now
-  **allowed up to the cap** (it is no longer a `PkSetDrift` self-abort), which makes guarded
-  apply usable over keyed predicates, not only fully-enumerated `WHERE id=42`. Over the cap →
-  abort (`CapExceeded`), re-propose / re-approve with a larger cap.
-- **The honest residual (DISCLOSED):** side-effecting **AFTER-triggers fire on the approved
-  rows**. The typed-inverse restores the *target + cascade* rows, but a trigger that writes a
-  relation **OUTSIDE** the captured inverse (e.g. an audit/log table, or any
-  non-cascade-non-target write) has its **effect NOT undone** by the revert (the reconciliation
-  refuses an *unpredicted* / over-predicted such write, but a *predicted* in-radius trigger
-  write — e.g. an INSERT into an audit table the dry-run measured — is committed and its row is
-  not removed on revert). This is **surfaced to the human at approval** as a first-class fact
-  (`RequestElevationResult.side_effecting_triggers` lists the trigger names that fire), so
-  approving is an informed "I accept these side effects on the approved rows".
-- **Why it is not closed:** dropping the checksum is the founder's decision; the cap + predicate
-  gate carry the absolute floor (bounded magnitude + pinned identity + reversibility), proven by
-  the gate's 0-FN/0-FP corpus and the `gate_has_teeth` cap flip. Effect-undo of arbitrary
-  trigger writes is out of scope for the typed-inverse MVP (it would require a generic
-  trigger-effect inverse); the honest move is to **disclose + surface**, not to silently claim
-  it is reverted.
-- **Repro:** `dbsafe-bench` `magnitude-drift-over-cap` (cap=5, live=8 → `CapExceeded` →
-  REVERTED) + `gate_has_teeth::flipping_the_absolute_cap_trips_the_gate`; the env-gated PG18
-  ITs `apply_grant_it::apply_time_magnitude_drift_rejects_via_cap_no_mutation`,
-  `within_cap_concurrent_insert_still_commits_reversibly`,
-  `join_correlated_update_from_is_refused_before_txn`; the cap unit tests
-  `apply::tests::cap_exceeded_on_{rows,wal_bytes}_*`; binding v2
-  `grant::tests::t_grant_v1_token_fails_closed_under_v2`.
-- **SPEC.amendments tie:** "EPIC #91 — the exact-PK-set checksum is DROPPED; identity →
-  predicate gate, magnitude → absolute cap".
+## B9 — Generic SQL classification does not replace live catalog compatibility checks
 
-## B9 — A **bare, unqualified** cast / type-literal to a side-effecting user type is classified Read (only *qualified* type targets fail closed)
+- **Damage class:** side effects or access outside the intended read surface if a
+  deployment treats a generic-parser verdict as PostgreSQL-native semantic
+  certification. **Defense layer:** the Recognized Read Subset, database grants,
+  the live doctor assessment, and schema-change controls.
+- **What the classifier denies:** all parser-represented `DataType::Custom`
+  targets — bare or qualified — are NotRead. PostgreSQL generic type literals such
+  as `mytype 'value'`, which the generic parser represents as a single-quoted
+  alias rather than a type node, are now separately denied. Record-population and
+  recordset functions (`json[b]_to_record[set]` and
+  `json[b]_populate_record[set]`) are deliberately absent from the function
+  allowlist: their table-function output-column definitions can carry a
+  caller-chosen custom type in an AST field outside an expression cast. Bare
+  functions, non-allowlisted functions, qualified/custom operators, CTEs, row locks,
+  unqualified base relations, and unsupported statement/AST shapes are also denied. The proxy
+  additionally refuses negative or user-created (`>= 16384`) client-declared
+  Parse parameter type OIDs before PostgreSQL can run a domain CHECK, input
+  function, or cast during Bind. OID 0 and bootstrap catalog OIDs remain eligible.
+  The proxy pins `search_path=pg_catalog`.
+- **What remains load-bearing:** `sqlparser` does not perform PostgreSQL's native
+  catalog resolution. A green Production Read assessment therefore also depends
+  on doctor inspecting effective table- and column-level SELECT grants and
+  rejecting readable non-ordinary relations, custom/generated column semantics,
+  RLS/rules/inheritance, custom index/table-access semantics, non-bootstrap
+  objects in `pg_catalog`, and every user-created `pg_cast` row. Doctor evidence
+  is point-in-time; catalog or grant changes after preflight can invalidate it.
+  When Production Read routes to a replica, role attributes, memberships, and
+  effective grants are inspected on that exact read endpoint rather than
+  inferred from a same-named role on the primary.
+- **Deployment response:** explicit PostgreSQL SELECT grants — not
+  `RolePolicy.select_whitelist`, which is currently parsed but inert — define the
+  read surface. Prevent the runtime roles from changing schema/catalog state,
+  gate migrations, and rerun doctor after every relevant DDL, extension, grant,
+  or role change. Unknown or stale catalog evidence is unsupported.
+- **Repro / teeth:** `crates/pgwire/tests/classifier.rs` pins bare and qualified
+  custom casts, generic type literals (bare, qualified, quoted, and nested), a
+  `jsonb_to_recordset` custom output-column type, functions, operators, CTEs, row
+  locks, and unqualified relations as NotRead. The recordset case is pinned in
+  `custom_cast_and_generic_type_literal_are_not_read`.
+  `crates/proxy/src/enforce.rs` and its session tests pin user-created Parse
+  parameter OIDs as blocked before any backend frame or Bind, while OID 0 and
+  bootstrap OIDs remain eligible.
+  `crates/cli/tests/doctor_it.rs::doctor_fails_closed_then_passes_when_hardened`
+  has real-Postgres red legs for column-level writes, a side-effecting
+  column-readable view, generated columns, a user-endpoint cast, a readable
+  custom type, and an injected `pg_catalog` overload, then proves the check
+  passes after each hazard is removed. The live catalog query is
+  `doctor_read_semantic_check` in `crates/cli/src/main.rs`.
 
-- **Damage class:** N/A (residual scope of the cooperative read classifier, not a
-  deterministic-floor false-negative). **Defense layer:** the fail-closed read-only
-  classifier (`pgb_pgwire::classify`, M2a #114 / #115) — a *defense-in-depth* advisory
-  gate, backstopped by `statement_timeout` + the byte/row cutoff, and fully closable at
-  the DB.
-- **What it is:** the classifier routes every cast-target type through
-  `cast_target_type_is_read_safe` — for `Expr::Cast` (`x::t`, `CAST(x AS t)`),
-  `Expr::Convert` (`CONVERT(x, t)`), and `Expr::TypedString` (the type-literal
-  `mytype 'lit'`, `xml '<a/>'`). A **schema-qualified** target (`x::public.evil`,
-  `CAST(x AS myschema.t)`, `CONVERT(x, public.evil)`, incl. the array/wrapper forms
-  `public.evil[]`) fails closed → NotRead, because a qualified user type invokes that
-  type's INPUT function, which could side-effect. But a **bare, unqualified** target
-  (`x::mytype`, `mytype 'lit'`) where `mytype` is a user type whose INPUT function
-  side-effects still classifies **Read**. The residual is inherent to the conservative
-  split: sqlparser models several BARE built-in PostgreSQL types (`inet`, `citext`,
-  `hstore`, `ltree`, …) as bare `DataType::Custom`, so failing closed on *every* bare
-  `Custom` would **over-block legitimate builtin reads** — a real capability loss. We
-  therefore fail closed only on the *qualified* form and leave bare `Custom` open.
-- **Why it is not closed (and why it is near-theoretical):** it is **extremely exotic** —
-  a type's INPUT function is near-universally **pure** (parse-a-literal), and PostgreSQL
-  runs it on the string→internal conversion; a side-effecting input function is a
-  deliberately-hostile artifact, not something a normal schema contains. It **cannot be
-  schema-qualified** (the qualified form fails closed by B9's own guard), so the bypass is
-  confined to a *bare* reference to a hostile user type on the agent's `search_path`. And
-  it is **bounded** by the same two independent backstops as every read: the
-  `statement_timeout` budget and the per-role byte/row cutoff (a side-effecting input fn
-  cannot run unbounded or exfiltrate beyond ≤ B — see B1). Finally it is **fully closed at
-  the DB, opt-in**: the `REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC`
-  (+ `ALTER DEFAULT PRIVILEGES … REVOKE EXECUTE`) in the opt-in
-  `deploy/sql/21_public_lockdown.sql` (moved out of the agent-only default by #108 — see
-  B-lo) removes the `PUBLIC`-flowing EXECUTE on `public`-schema user functions — a user
-  type's input function included — so on a dedicated/hardened DB the bare-cast residual is
-  denied at the WALL regardless of the cooperative classifier's verdict.
-- **Repro / teeth:** the classifier unit tests
-  (`crates/pgwire/tests/classifier.rs`) prove the *qualified* direction fails closed and
-  the *bare/builtin* direction stays Read for all three node kinds
-  (`cast_to_qualified_or_nonbuiltin_type_is_not_read`,
-  `convert_to_qualified_or_nonbuiltin_type_is_not_read`,
-  `typed_string_type_literal_routes_through_the_cast_guard`); the fuzz oracle
-  (`fuzz/fuzz_targets/classifier.rs` `SIDE_EFFECTING_SELECTS`) carries unconditional teeth
-  for the qualified-cast class (`SELECT x::public.evil`, `…::public.evil[]`,
-  `CONVERT(x, public.evil)`, a CTE-wrapped form) so a regression that reopened the
-  *qualified* direction is caught. The bare residual has **no** teeth by design — it is the
-  disclosed limit, not a bug.
-- **SPEC.amendments tie:** M2a (#114) function-call fail-closed gate + #115 operator/cast/
-  lock classes; the conservative "qualified fails closed, bare stays open" cast split is
-  documented in `crates/pgwire/src/classifier.rs` (`cast_target_type_is_read_safe`).
+## B10 — Warden breaker state is not consumed by the proxy
+
+- **Damage class:** availability and runaway containment. **Defense layer:**
+  out-of-band warden.
+- **What works:** the running warden observes the posture-selected target,
+  terminates tagged runaway sessions, emits slot alarms, trips its in-process
+  breaker state, and appends covered actions to `_meta`.
+- **What is deferred:** no proxy Interface consumes that state. A breaker-open
+  result is an alarm/evidence event; it does not refuse new proxy connections or
+  statements. Operator automation must perform traffic shedding if required.
+- **Authentication limit:** `WardenCredential` is a publicly mintable in-process
+  Rust marker, not an authenticated warden-to-proxy channel or external principal.
+  The running agent does not receive a breaker-control Interface, but the type
+  alone is not a security boundary.
+- **Evidence:** `crates/warden/src/{poller,run,breaker}.rs` and the explicit
+  deferral in the breaker Module; proxy integration is absent.
+
+## B11 — Rehearsal clone identity and governance are operator-attested
+
+- **Damage class:** write rehearsal side effects. **Posture:** Experimental Write.
+- **What works:** applyd requires `clone.provider: dblab`, a non-empty rehearsal
+  DSN distinct from the primary DSN, and a different running PostgreSQL instance
+  identified by `(pg_control_system().system_identifier,
+  pg_postmaster_start_time())`. Unix/TCP aliases and different databases on one
+  postmaster are refused; physical clones with their own postmaster are admitted.
+  It never silently falls back to primary transaction rehearsal in Experimental
+  Write Posture. The apply and rehearsal roles must retain `EXECUTE` on
+  `pg_control_system()`; stock PostgreSQL grants this through `PUBLIC`, but a
+  hardened deployment may have revoked it.
+- **What is not proven:** applyd does not provision DBLab or cryptographically
+  attest clone provenance, snapshot freshness, topology, governance, teardown,
+  or isolation from external services. Distinct postmasters can still share
+  infrastructure and external credentials.
+- **Operator requirement:** provision and retain evidence for the clone lifecycle;
+  remove or redirect triggers, foreign access, security-definer functions, and
+  external credentials. Unknown means do not enable Experimental Write.
+- **Evidence:** `crates/applyd/src/main.rs` and
+  `crates/clone-orchestrator/tests/clone_governance_it.rs` prove the implemented
+  identity check and local test Adapter, not external DBLab attestation.
+
+## B12 — Final write audit is not atomic with the primary mutation
+
+- **Damage class:** write accountability and recovery ambiguity. **Posture:**
+  Experimental Write only.
+- **What works:** apply stages typed inverse material in `_meta`, then appends a
+  hash-chained `apply_precommit_intent` structurally bound to `proposal_id`,
+  `recovery_id`, and `inverse_digest` before primary `COMMIT` is permitted.
+  Revert appends a bound `revert_precommit_intent` before opening the primary
+  revert transaction. Either pre-commit append failure prevents primary mutation.
+  A clean success advances recovery state and appends a definitive final record.
+- **Residual:** the application-data transaction, recovery-state transition, and
+  definitive `apply_committed`/`revert_committed` append use separate database
+  transactions/connections. If recovery
+  finalization or the audit sink fails after primary commit, applyd cannot roll
+  back the already-committed mutation. It reports failure; `STAGED`/`REVERTING`
+  state may remain ambiguous and block later writes; the definitive
+  `apply_committed`/`revert_committed` record may be absent. There is no atomic
+  cross-database audit guarantee.
+- **Operator requirement:** treat `AUDIT_FAILED`, `RECOVERY_FAILED`, `STAGED`, and
+  `REVERTING` as incidents requiring reconciliation of primary state, recovery
+  material, and the audit chain before writes resume.
+- **Evidence:** ordering is explicit in `crates/applyd/src/service.rs`;
+  `apply_does_not_report_success_when_the_audit_append_fails` covers the
+  post-commit audit failure, and recovery-store unit tests cover
+  `STAGED`/`REVERTING` ambiguity blocking.
 
 ---
 
-## B-lo — Default (agent-only) BYO hardening leaves `PUBLIC`-default write surfaces at the DB level; through the proxy they are Blocked by the M2a fail-closed classifier, direct-to-DB by the network boundary — not a DB revoke (#108)
+## B-lo — Shared-database PUBLIC privileges keep the proxy classifier and origin seam load-bearing
 
-**Scope ledger (NOT a floor false-negative).** As of #108 (M2), the default BYO
+**Shared-database residual.** As of #108 (M2), the default BYO
 role hardening `deploy/sql/10_hardened_role.sql` is **agent-role-only** and NEVER
 mutates `PUBLIC` — that removes the global blast radius that took down a production
 DB (KNOWN_DANGERS.md D1). The honest cost: on a **shared** BYO DB the agent, as a
@@ -346,29 +345,33 @@ role `REVOKE … FROM pgb_agent` cannot subtract a `PUBLIC` grant):
 - **Function `EXECUTE`** on functions created in `public` *after* apply (language default).
 - **`CREATE` on schema `public` — PG14 ONLY** (PG15+ removed the `PUBLIC` default).
 
-**Why this is NOT a floor bypass — and how M2a closed the realistic path.** The agent
+**Why this remains load-bearing.** The agent
 can only *reach* these surfaces if it can connect to the DB and get the statement
-executed. The **realistic agent path is through the proxy**, and there the **M2a
-fail-closed read classifier** (`pgb_pgwire::classify`, #114/#115) is the un-foolable
-gate: a `SELECT` is `Read` only if EVERY function it references is on the curated
+executed. The **realistic agent path is through the proxy**, and there the
+default-deny Recognized Read Subset (`pgb_pgwire::classify`, #114/#115) is the
+load-bearing gate: a `SELECT` is `Read` only if every function it references is on the curated
 read-safe allowlist, so `SELECT lo_create(0)` / `SELECT lowrite(…)` / `SELECT
 some_write_fn()` / `SELECT a OPERATOR(public.wop) b` / `SELECT x::public.evil` all
 classify **NotRead → Blocked at the proxy floor** (with cost/byte/timeout budgets +
 audit). `CREATE TEMP TABLE` and `CREATE TABLE public.x` are DDL — already `NotRead`
 structurally. So the `PUBLIC`-default write class above is **denied through the proxy
-without any `… FROM PUBLIC` revoke** — that is precisely what makes removing the
-DB-level revoke from the default SAFE for the through-proxy path. The **direct-to-DB
-path** (agent bypassing the proxy) is prevented by the **§3 Layer-0 network boundary**
-(pg_hba restricts `pgb_agent` to connect ONLY from the proxy host — no direct libpq
-path exists); the `… FROM PUBLIC` revokes were always *defense-in-depth* for that
-boundary-prevented direct-connect case, and are fully restored at the DB level by the
-opt-in lockdown for a dedicated DB.
+without any `… FROM PUBLIC` revoke** for the enumerated shapes. This makes the
+agent-scoped default usable on a shared database, but only within the classifier's
+documented semantic surface. The **direct-to-DB
+path** (agent bypassing the proxy) must be closed by the **§3 Layer-0 deployment
+boundary**: `pg_hba` plus external network policy must admit only a dedicated
+proxy process/egress identity. Doctor blocks missing, unreadable, invalid, or
+visibly open HBA evidence outside Development, but it cannot prove external
+firewalls or that another process shares the allowed identity. If that independent
+evidence is absent, the deployment is unsupported. The opt-in lockdown restores
+the DB-level deny for a dedicated DB.
 
-**Residuals (small + honest).** The direct-to-DB path (past the network boundary) still
-leaves, at the DB level: the **bare/unqualified cast** to a side-effecting user type
-(B9 — exotic, `statement_timeout`-bounded), and on **PG14 only** the `CREATE TABLE
-public.x` default (`PUBLIC` keeps `CREATE` on 14; PG15+ removed it). Both are gated by
-the network boundary and restored by the opt-in lockdown.
+**Residuals (small + honest).** The direct-to-DB path (past the network boundary)
+still leaves, at the DB level, the `PUBLIC`-default surfaces enumerated above and,
+on **PG14 only**, `CREATE TABLE public.x` (`PUBLIC` keeps `CREATE` on 14; PG15+
+removed it). They are gated by the network seam. The opt-in lockdown restores
+those DB-level denies for a dedicated database. It does not replace B9's live
+catalog assessment or schema-change controls.
 
 **Repro / disclosure.** `deploy/test/wall_matrix.sh` PHASE 1 asserts these as *documented
 DB-level residuals* on the agent-only default (at the DB level the agent CAN `CREATE TEMP
@@ -383,21 +386,27 @@ lockdown (clone-rehearsed per D1).
 
 ### Bottom line
 
-None of B1–B9 or B-lo is a deterministic-floor false-negative: the catastrophic-FN ledger
-(`dbsafe-bench/golden/known_bypasses.json`) is **empty**, and the gate keeps it
-empty (0 FN / 0 FP over the frozen corpus). B1–B9 are the honest **scope** of the
-MVP — bounded (not zero) read disclosure, a cooperative MCP, single-int-PK apply,
-deferred cross-process attestation, a file-anchor stand-in, a stubbed (tighten-only)
-RiskEngine, an inert `replica.dsn` (no replica read-routing / degraded-budget
-differential yet, deferred → #77), (B8, EPIC #91) the grant scope — identity by the
-predicate gate + magnitude by the cap (the exact-PK-set checksum is **removed**), with the
-honest residual that AFTER-trigger effects on the approved rows are not undone (surfaced at
-approval), and (B9) the near-theoretical bare/unqualified cast-to-a-side-effecting-user-type
-residual of the read classifier (only *qualified* type targets fail closed; bounded by
-`statement_timeout` + the byte/row cutoff and fully closed by the opt-in `FROM PUBLIC`
-EXECUTE revoke) — each disclosed here with a repro and tied to its SPEC.amendments entry. **B-lo**
-(#108) is the agent-only-default residual: `PUBLIC`-default write surfaces remain at the DB
-level on a shared BYO DB, gated for the realistic through-proxy path by the M2a fail-closed
-read classifier (the `lo_*`/function/operator/qualified-cast write class is Blocked at the
-proxy floor — #114/#115) and for the direct-to-DB path by the §3 network boundary, with the
-opt-in `21_public_lockdown.sql` restoring the DB-level deny for a dedicated DB.
+The frozen corpus is green, but this ledger lists important behavior outside or
+at the edge of that corpus. In v0.1:
+
+- read disclosure is bounded rather than prevented;
+- the MCP is cooperative and some local refusals are process-logged only;
+- write tools are Experimental Posture and limited to the exact-key envelope;
+- cross-process session attestation is incomplete;
+- durable recovery is implemented for Experimental Write, with ambiguous
+  `STAGED`/`REVERTING` states blocking later writes until operator reconciliation;
+- the local anchor is development-only;
+- the LLM risk gate is absent;
+- replica routing is active, while physical recovery/lag posture remains deployment evidence;
+- bounded predicates, triggers, and cascades are outside the write envelope;
+- generic-parser classification depends on current live catalog compatibility
+  evidence and schema-change controls;
+- shared-database `PUBLIC` privileges keep the classifier and proxy-origin seam
+  load-bearing;
+- final Experimental Write audit rows are not atomic with primary mutations, so
+  ambiguous recovery state and a missing definitive audit row require incident
+  reconciliation.
+
+These are customer-relevant limitations, not taxonomy exceptions. A deployment
+that cannot prove its required topology or eliminate unsupported schema semantics
+is not in Production Read Posture.

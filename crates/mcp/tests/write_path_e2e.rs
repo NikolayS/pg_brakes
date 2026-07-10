@@ -20,12 +20,12 @@
 //!   * a **structural** op (DROP/TRUNCATE) and a **steerable predicate**
 //!     (`UPDATE … FROM` / `WHERE status=…`) → **REFUSED** (`NOT_REHEARSABLE`, the
 //!     predicate gate / certify), recorded on the `_meta` chain;
-//!   * a supported single-int-PK write (`WHERE id % 2 = 0`): `dry_run` bounds it;
+//!   * a supported exact-key write (`WHERE id IN (…)`): `dry_run` bounds it;
 //!     `apply_write` WITHOUT a grant → `APPROVAL_REQUIRED`; the operator `approve`
-//!     (OUT-of-band over the socket, carrying the signing key) → `apply_write`
+//!     (OUT-of-band over the socket, with local signing after inspection) → `apply_write`
 //!     **commits a bounded write** (the even rows change, the odd rows do not),
 //!     reported reversible — the rows are read back from the backend to prove it;
-//!   * an **over-cap** write (magnitude drift past the approved cap) → `BLAST_DRIFT`
+//!   * an **exact-key-set drift** after approval → `BLAST_DRIFT`
 //!     abort, **no mutation** (the row count is unchanged);
 //!   * `apply_write` without a matching `confirm_rows` → blocked
 //!     (`CONFIRM_REQUIRED` at the MCP forcing function, `CONFIRM_MISMATCH` at
@@ -37,6 +37,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -47,6 +48,7 @@ use rmcp::ServiceExt;
 use rmcp::model::CallToolRequestParams;
 
 use pgb_mcp::{ApplydClient, ApplydConfig, AuditConfig, AuditReader, PgBrakesMcp};
+use pgb_policy::{GrantBinding, GrantToken, Posture};
 
 const ROLE: &str = "app_writer";
 const SESSION: &str = "mcp-write-e2e";
@@ -295,11 +297,13 @@ impl Applyd {
         let statedir = std::env::temp_dir().join(format!("pgb-mcp-applyd-{tag}-{port}"));
         let _ = std::fs::remove_dir_all(&statedir);
         std::fs::create_dir_all(&statedir).unwrap();
+        std::fs::set_permissions(&statedir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let socket = statedir.join("applyd.sock");
         let anchor = statedir.join("anchor.worm");
 
         // The seeded DB is the `_meta` chain DB too (the IT convention).
-        let meta_dsn = format!("host=127.0.0.1 port={port} dbname={dbname} user=postgres");
+        let meta_dsn =
+            format!("host=127.0.0.1 port={port} dbname={dbname} user=postgres sslmode=disable");
 
         let bin = applyd_bin_path();
         let child = Command::new(&bin)
@@ -315,8 +319,9 @@ impl Applyd {
             .env("PGB_BACKEND_HOST", "127.0.0.1")
             .env("PGB_BACKEND_PORT", port.to_string())
             .env("PGB_BACKEND_DB", dbname)
-            .env("PGB_BACKEND_ROLE", "postgres")
+            .env("PGB_APPLYD_ROLE", "postgres")
             .env("PGB_BACKEND_PASSWORD", "unused-trust-auth")
+            .env("PGB_DEV_ALLOW_PLAINTEXT_PG", "true")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -390,7 +395,7 @@ fn approver_keypair() -> (String, String) {
 fn build_server(socket_path: &str, meta_dsn: &str) -> PgBrakesMcp {
     let applyd = ApplydClient::new(ApplydConfig {
         socket_path: socket_path.to_string(),
-        role: ROLE.to_string(),
+        role: "postgres".to_string(),
         session_id: SESSION.to_string(),
         timeout_ms: 30_000,
     });
@@ -398,6 +403,7 @@ fn build_server(socket_path: &str, meta_dsn: &str) -> PgBrakesMcp {
         dsn: meta_dsn.to_string(),
     });
     PgBrakesMcp::new(ROLE, SESSION)
+        .with_posture(Posture::ExperimentalWrite)
         .with_applyd(applyd)
         .with_audit(audit)
 }
@@ -478,7 +484,11 @@ async fn mcp_writes_traverse_the_live_applyd_floor_refuse_bound_approve_commit_o
     let socket_path = applyd.socket_path();
 
     // ---- the SHIPPED MCP server + a REAL MCP client over the duplex pipe ----
-    let server = build_server(&socket_path, &dsn);
+    // The shared PostgreSQL client defaults to verified TLS. This throwaway
+    // Development cluster intentionally has no certificates, so only the audit
+    // reader DSN opts out explicitly; raw fixture reads continue using NoTls.
+    let audit_dsn = format!("{dsn} sslmode=disable");
+    let server = build_server(&socket_path, &audit_dsn);
     let client = connect_client(server).await;
 
     // ---- 0. the catalog stays nine; NO approve tool ----
@@ -571,7 +581,7 @@ async fn mcp_writes_traverse_the_live_applyd_floor_refuse_bound_approve_commit_o
     })
     .await
     .unwrap();
-    let forward = "UPDATE public.accounts SET balance = 0 WHERE id % 2 = 0";
+    let forward = "UPDATE public.accounts SET balance = 0 WHERE id IN (2, 4, 6, 8)";
     let proposed = call_tool(
         &client,
         "propose_write",
@@ -587,7 +597,7 @@ async fn mcp_writes_traverse_the_live_applyd_floor_refuse_bound_approve_commit_o
         .as_str()
         .expect("proposal_id")
         .to_string();
-    eprintln!("[ok] propose_write(UPDATE … WHERE id%2=0) → proposal {proposal_id}");
+    eprintln!("[ok] propose_write(UPDATE … WHERE id IN exact set) → proposal {proposal_id}");
 
     let dry = call_tool(
         &client,
@@ -608,6 +618,20 @@ async fn mcp_writes_traverse_the_live_applyd_floor_refuse_bound_approve_commit_o
         serde_json::json!(true),
         "the UPDATE is reversible (pre-image captured): {dry}"
     );
+    let exact_keys = dry["blast_radius"]["exact_pk_set"]
+        .as_array()
+        .expect("exact_pk_set")
+        .clone();
+    assert_eq!(
+        exact_keys.len(),
+        4,
+        "all four typed keys are disclosed: {dry}"
+    );
+    let key_checksum = dry["blast_radius"]["pk_set_checksum"]
+        .as_str()
+        .expect("pk_set_checksum")
+        .to_string();
+    assert!(key_checksum.starts_with("sha256:"), "{dry}");
     // The RiskEngine stub verdict is captured/logged only — Allow, never teeth.
     assert_eq!(dry["risk"]["verdict"], serde_json::json!("ALLOW"));
     let confirm_token = dry["confirm_token"]
@@ -685,6 +709,8 @@ async fn mcp_writes_traverse_the_live_applyd_floor_refuse_bound_approve_commit_o
         cap_max_rows >= total_rows,
         "the suggested cap covers the dry-run footprint: {elev}"
     );
+    assert_eq!(elev["exact_pk_set"], serde_json::json!(exact_keys));
+    assert_eq!(elev["pk_set_checksum"], serde_json::json!(key_checksum));
     eprintln!(
         "[ok] request_elevation → ticket {request_id}; suggested cap_max_rows={cap_max_rows}"
     );
@@ -730,6 +756,11 @@ async fn mcp_writes_traverse_the_live_applyd_floor_refuse_bound_approve_commit_o
         serde_json::json!(true),
         "the committed write is reversible: {applied}"
     );
+    assert_eq!(applied["rows_written"], serde_json::json!(4));
+    let recovery_id = applied["recovery_id"]
+        .as_str()
+        .expect("durable recovery receipt id");
+    assert!(recovery_id.starts_with("recovery-"), "{applied}");
     // Read the ACTUAL committed rows back from the backend — the proof the write went
     // through applyd→guarded_apply→the backend, not a fake.
     let after = tokio::task::spawn_blocking({
@@ -749,10 +780,10 @@ async fn mcp_writes_traverse_the_live_applyd_floor_refuse_bound_approve_commit_o
         "[ok] apply_write (granted) → COMMITTED: even rows zeroed, odd rows untouched (read back from the backend)"
     );
 
-    // ---- 8. an OVER-CAP write → BLAST_DRIFT abort, no mutation ----
-    // Approve a DELETE of the even rows, then INSERT many new even rows so the live
-    // DELETE's magnitude blows past the approved cap → CapExceeded → BLAST_DRIFT.
-    let del_forward = "DELETE FROM public.accounts WHERE id % 2 = 0";
+    // ---- 8. exact approved-key drift → BLAST_DRIFT abort, no mutation ----
+    // Approve an exact DELETE set, then remove one approved row out of band. The
+    // live RETURNING set is smaller than the signed set, so apply must roll back.
+    let del_forward = "DELETE FROM public.accounts WHERE id IN (2, 4, 6, 8)";
     let del_proposed = call_tool(
         &client,
         "propose_write",
@@ -790,17 +821,13 @@ async fn mcp_writes_traverse_the_live_applyd_floor_refuse_bound_approve_commit_o
     })
     .await
     .unwrap();
-    // MAGNITUDE DRIFT: many new even rows appear AFTER the grant signed.
+    // EXACT-SET DRIFT: one approved row disappears AFTER the grant signed.
     tokio::task::spawn_blocking({
         let dsn = dsn.clone();
         move || {
             let mut c = Client::connect(&dsn, NoTls).unwrap();
-            c.batch_execute(
-                "INSERT INTO public.accounts(id, owner, balance) VALUES \
-                 (10,'d',5),(12,'d',5),(14,'d',5),(16,'d',5),(18,'d',5),\
-                 (20,'d',5),(22,'d',5),(24,'d',5),(26,'d',5),(28,'d',5)",
-            )
-            .unwrap();
+            c.batch_execute("DELETE FROM public.accounts WHERE id = 8")
+                .unwrap();
         }
     })
     .await
@@ -824,7 +851,7 @@ async fn mcp_writes_traverse_the_live_applyd_floor_refuse_bound_approve_commit_o
     assert_eq!(
         overcap["code"],
         serde_json::json!("BLAST_DRIFT"),
-        "the over-cap DELETE aborts (CapExceeded → BLAST_DRIFT): {overcap}"
+        "the exact-set-drifted DELETE aborts: {overcap}"
     );
     let count_after = tokio::task::spawn_blocking({
         let dsn = dsn.clone();
@@ -834,10 +861,10 @@ async fn mcp_writes_traverse_the_live_applyd_floor_refuse_bound_approve_commit_o
     .unwrap();
     assert_eq!(
         count_before, count_after,
-        "no DELETE committed on over-cap drift"
+        "no apply DELETE committed on exact-set drift"
     );
     eprintln!(
-        "[ok] apply_write (over-cap) → BLAST_DRIFT abort; row count unchanged ({count_after})"
+        "[ok] apply_write (exact-set drift) → BLAST_DRIFT abort; row count unchanged ({count_after})"
     );
 
     // ---- 9. injection-via-data cannot widen capability ----
@@ -888,8 +915,8 @@ async fn mcp_writes_traverse_the_live_applyd_floor_refuse_bound_approve_commit_o
     drop(applyd);
     drop(pg);
     eprintln!(
-        "[PASS] MCP write path through the live applyd floor: refuse → bound → approve → commit \
-         (bounded+reversible) → over-cap abort; confirm_rows forcing + injection inert; audit chain."
+        "[PASS] MCP write path through the live applyd floor: refuse → exact-set rehearse/disclose \
+         → approve → durable commit → exact-set-drift abort; confirm forcing + audit chain."
     );
 }
 
@@ -904,21 +931,54 @@ impl OperatorSocket {
         let stream = UnixStream::connect(&self.socket).expect("operator connect");
         let mut writer = stream.try_clone().unwrap();
         let mut reader = BufReader::new(stream);
-        let req = serde_json::json!({
+        let inspect = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 9001,
-            "method": "approve",
+            "method": "inspect_approval",
             "params": {
                 "request_id": request_id,
                 "approver_id": "operator-1",
-                "signing_key_hex": signing_key_hex,
                 "nonce": nonce,
                 "grant_ttl_millis": 120_000u64,
             }
         });
-        writeln!(writer, "{req}").unwrap();
+        writeln!(writer, "{inspect}").unwrap();
         writer.flush().unwrap();
         let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let inspected: serde_json::Value =
+            serde_json::from_str(&line).expect("inspect_approval response");
+        assert!(
+            inspected["error"].is_null(),
+            "operator inspection must succeed: {inspected}"
+        );
+        let binding: GrantBinding = serde_json::from_value(inspected["result"]["binding"].clone())
+            .expect("daemon returned canonical GrantBinding");
+        let seed: [u8; 32] = hex::decode(signing_key_hex)
+            .expect("operator seed hex")
+            .try_into()
+            .expect("32-byte operator seed");
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let grant = GrantToken::sign(binding, &signing_key);
+        let approve = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 9002,
+            "method": "approve",
+            "params": {
+                "request_id": request_id,
+                "approver_id": "operator-1",
+                "binding": grant.binding,
+                "signature_hex": grant.signature_hex,
+                "confirmation_evidence": "write-path e2e reviewed exact-key grant",
+            }
+        });
+        assert!(
+            !approve.to_string().contains(signing_key_hex),
+            "private signing seed must never cross the applyd socket"
+        );
+        writeln!(writer, "{approve}").unwrap();
+        writer.flush().unwrap();
+        line.clear();
         reader.read_line(&mut line).unwrap();
         let resp: serde_json::Value = serde_json::from_str(&line).expect("approve response");
         assert!(

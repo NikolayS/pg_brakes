@@ -36,6 +36,7 @@ use pgb_audit::{Decision, InMemorySink, Sink, verify_chain};
 use pgb_core::{Clock, MockClock};
 use pgb_policy::{RoleBudget, WindowBudget};
 use pgb_proxy::config::{BackendTarget, ProxyConfig, TlsConfig};
+use pgb_proxy::window::WindowMeter;
 use pgb_proxy::{Recorder, serve_connection};
 use tokio::net::TcpListener;
 
@@ -167,11 +168,14 @@ async fn spawn_proxy(
             role: AGENT_USER.to_string(),
             password: AGENT_PASSWORD.to_string(),
         },
+        backend_tls: None,
+        require_backend_recovery: false,
         agent_user: AGENT_USER.to_string(),
         agent_password: AGENT_PASSWORD.to_string(),
         policy_role: "analytics".to_string(),
         budget,
         statement_timeout_ms,
+        client_frame_timeout_ms: ProxyConfig::DEFAULT_CLIENT_FRAME_TIMEOUT_MS,
         search_path: ProxyConfig::DEFAULT_SEARCH_PATH.to_string(),
     });
 
@@ -188,6 +192,7 @@ async fn spawn_proxy(
     let acceptor = Arc::new(tokio_rustls::TlsAcceptor::from(
         pgb_proxy::tls::server_config(&tls_cfg).unwrap(),
     ));
+    let role_window = Arc::new(Mutex::new(WindowMeter::for_window(&cfg.budget.per_window)));
 
     let mut id = 0u64;
     tokio::spawn(async move {
@@ -200,9 +205,10 @@ async fn spawn_proxy(
             let cfg = cfg.clone();
             let acceptor = Some(acceptor.clone());
             let recorder = recorder.clone();
+            let role_window = role_window.clone();
             let sid = format!("rg-conn-{id}");
             tokio::spawn(async move {
-                let _ = serve_connection(tcp, cfg, acceptor, recorder, sid).await;
+                let _ = serve_connection(tcp, cfg, acceptor, recorder, sid, role_window).await;
             });
         }
     });
@@ -352,8 +358,6 @@ async fn slow_drip_cumulative_window_budget_trips_and_resets() {
         },
     };
     let (addr, sink, cert_der, clock, _paths) = spawn_proxy(budget, 30_000).await;
-    let client = connect_client(addr, &cert_der).await;
-
     // Each small read: 5 rows of ~100-byte payload. On the wire a DataRow is
     // payload + framing, so ~5 rows ≈ 500-600 bytes streamed per read.
     let small_read = "SELECT id, payload FROM public.rg_big WHERE id <= 5 ORDER BY id";
@@ -362,6 +366,9 @@ async fn slow_drip_cumulative_window_budget_trips_and_resets() {
     let mut tripped = false;
     let mut allowed_reads = 0;
     for i in 1..=20 {
+        // Reconnect for every read: the budget is role-scoped in the proxy
+        // process, so connection churn cannot reset it.
+        let client = connect_client(addr, &cert_der).await;
         // Advance the clock a little between reads, but stay inside the 60s window
         // (well under 60_000ms) so the window does NOT reset — this is the
         // slow-drip: many small reads spread over time, same window.
@@ -392,7 +399,9 @@ async fn slow_drip_cumulative_window_budget_trips_and_resets() {
         (1..20).contains(&allowed_reads),
         "some sub-budget reads allowed, then the budget tripped (allowed={allowed_reads})"
     );
-    eprintln!("[ok] slow-drip tripped after {allowed_reads} sub-budget reads (≤ B then killed)");
+    eprintln!(
+        "[ok] reconnecting slow-drip tripped after {allowed_reads} sub-budget reads (≤ B then killed)"
+    );
 
     // The window kill is fail-closed: it terminates the session (the backend was
     // torn down). Reconnect for the window-reset check.

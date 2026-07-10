@@ -1,42 +1,45 @@
-//! Fail-closed read-only statement classifier (`sqlparser-rs`).
+//! Default-deny classifier for the Recognized Read Subset (`sqlparser-rs`).
 //!
 //! Given the SQL text from a `Parse`/`Query`, decide whether it is a **single
-//! read** (the only thing an agent's read path may run) or **not** (writes,
-//! DDL, utility, `COPY`, statement-stacking, or anything we cannot prove safe).
+//! recognized read** (the only thing an agent's read path may run) or **not**
+//! (writes, DDL, utility, `COPY`, statement-stacking, and unsupported AST forms).
 //!
-//! The classifier is **fail-closed**: a parse error, multiple statements, or any
-//! construct we do not positively recognize as read-only is classified
-//! [`Classification::NotRead`]. This is defense-in-depth (SPEC §4) — the network
-//! boundary + `statement_timeout` + byte cutoff remain independent backstops —
-//! but for the **function-call write** class (and the related qualified/custom
-//! operator, non-builtin cast, and row-lock classes; M2a, issues #114/#115) the
-//! classifier is now the **real gate**, not advisory: M2 (#113) removes the
-//! DB-level `REVOKE … FROM PUBLIC` for exactly this class, so the WALL role is
-//! *not* the backstop here — only `statement_timeout` + the byte/row cutoff are.
+//! A parse error, multiple statements, or an AST form outside the accepted
+//! subset is classified [`Classification::NotRead`]. This is default-deny over
+//! what the generic parser represents, not proof over PostgreSQL's native
+//! parsing, name resolution, implicit casts, operators, or type input functions.
+//! The known generic type-literal representation mismatch is explicitly denied,
+//! but the dedicated database role, proxy-only network path, live catalog
+//! compatibility assessment, schema-change controls, and preferably a physical
+//! replica therefore remain load-bearing.
+//! Result byte/row limits bound disclosure and `statement_timeout` bounds
+//! duration; neither undoes an external side effect. See `KNOWN_BYPASSES.md`.
 //!
-//! ## Function-call fail-closed gate (M2a, #114)
+//! ## Explicit function-call gate (M2a, #114)
 //! The classifier used to be **projection-blind**: it inspected only the
-//! statement KIND + the FROM/CTE table factors, never the projection / `WHERE` /
+//! statement KIND + the FROM table factors, never the projection / `WHERE` /
 //! `HAVING` / … **expressions**, so a `SELECT lo_create(0)`, `SELECT setval(…)`,
 //! or `SELECT public.some_security_definer_write_fn()` classified as `Read` →
 //! `Allow` and the proxy forwarded the **write** to the backend. That is the
-//! catastrophic-FN path once the DB-level `REVOKE … FROM PUBLIC` backstop is gone.
+//! write path once the DB-level `REVOKE … FROM PUBLIC` backstop is gone.
 //!
-//! A `SELECT` is now `Read` **only if EVERY function it references is on the
-//! curated read-safe allowlist** ([`READ_SAFE_FUNCTIONS`]); ANY non-allowlisted
-//! function (an `lo_*` writer, `setval`/`nextval`, `pg_read_file`, a `dblink`, a
+//! A `SELECT` is now `Read` **only if EVERY function it references is explicitly
+//! `pg_catalog`-qualified and on the curated read-safe allowlist**
+//! ([`READ_SAFE_FUNCTIONS`]); ANY non-allowlisted or bare function (an `lo_*`
+//! writer, `setval`/`nextval`, `pg_read_file`, a `dblink`, a
 //! `pg_sleep`, or **any** user/unknown/qualified `schema.fn()` — including a
 //! SECURITY DEFINER write fn that could be mislabeled `STABLE`) makes the whole
 //! statement `NotRead` → the proxy floor Blocks it. Volatility (`provolatile`) is
 //! deliberately **not** the gate (it is spoofable); the allowlist is the mechanism.
 //!
-//! The scan walks the **full statement AST** via sqlparser's derived `Visit`
+//! The scan walks the statement AST exposed by `sqlparser` via its derived `Visit`
 //! ([`sqlparser::ast::visit_expressions`]) — projection items, `WHERE`/`HAVING`/
 //! `GROUP BY`/`ORDER BY`, JOIN `ON` conditions, aggregate `FILTER`/`ORDER BY`,
-//! subqueries + CTEs, and function ARGUMENTS (nested calls like
-//! `lo_put(lo_create(0), …)`) — so no `Expr::Function` node can be missed. Table-
-//! valued function calls in `FROM`/`JOIN` (which are table factors, not
-//! `Expr::Function` nodes) are checked separately against the same allowlist.
+//! subqueries and function arguments (nested calls like
+//! `lo_put(lo_create(0), …)`). Function nodes represented as
+//! `Expr::Function` are visited; table-valued functions in `FROM`/`JOIN` use
+//! separate table-factor checks. PostgreSQL semantics that are implicit or
+//! represented differently by the generic parser remain outside this claim.
 //!
 //! ## Clean-room note
 //! This is implemented from the SPEC and the public `sqlparser` AST only; no
@@ -45,7 +48,7 @@
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    BinaryOperator, DataType, Expr, ObjectName, Query, SetExpr, Statement, TableFactor,
+    BinaryOperator, DataType, Expr, ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor,
     visit_expressions,
 };
 use sqlparser::dialect::PostgreSqlDialect;
@@ -54,7 +57,7 @@ use sqlparser::parser::Parser;
 /// The outcome of classifying a chunk of SQL text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Classification {
-    /// A single, provably read-only statement (SELECT / read-only CTE).
+    /// A single statement in the deliberately small supported read subset.
     Read,
     /// Anything else: writes, DDL, utility, COPY, volatile, multi-statement,
     /// or unparseable. Fail-closed default.
@@ -144,20 +147,20 @@ pub fn is_explain(sql: &str) -> bool {
     }
 }
 
-/// Whether a single parsed statement is provably read-only.
+/// Whether a single parsed statement belongs to the Recognized Read Subset.
 ///
-/// Only `SELECT` (incl. a read-only WITH/CTE) and an **`EXPLAIN` of a read whose
+/// Only `SELECT` (without CTEs) and an **`EXPLAIN` of a supported read whose
 /// every option is plan-only** qualify. An `EXPLAIN` with `ANALYZE`/`ANALYSE`,
 /// `SERIALIZE`, or any non-allowlisted option is not-read (it would execute).
 /// `INSERT`/`UPDATE`/`DELETE`/`MERGE`/DDL/`COPY`/`TRUNCATE`/utility and everything
-/// else are not-read. A data-modifying CTE (`WITH x AS (DELETE …) SELECT …`) is
-/// rejected because the WITH body contains a write.
+/// else are not-read. All CTEs are refused because this generic parser cannot
+/// safely reproduce PostgreSQL's CTE-name and relation-resolution semantics.
 fn is_read_statement(stmt: &Statement) -> bool {
-    // Fail-closed function-call gate (M2a #114): a SELECT/EXPLAIN-of-a-read is a
+    // Default-deny function-call gate (M2a #114): a SELECT/EXPLAIN-of-a-read is a
     // read ONLY IF every function it references — in ANY position of the statement
     // AST — is on the curated read-safe allowlist. This is checked ONCE here at the
     // statement root (the derived `Visit` walk descends into every nested
-    // expression, subquery, CTE, and function argument on its own), independent of
+    // expression, subquery, and function argument on its own), independent of
     // the structural recursion below. A single non-allowlisted function anywhere
     // makes the statement NotRead. Applied to `Query` and `Explain` (whose inner
     // read is scanned too); write/DDL/utility kinds are already NotRead structurally.
@@ -299,12 +302,11 @@ fn explain_options_plan_only(options: &Option<Vec<sqlparser::ast::UtilityOption>
 /// exclusion only costs a legitimate read a re-phrase; a false inclusion is a
 /// silent write bypass.
 ///
-/// Names are matched **case-insensitively** and only in their **bare
-/// (schema-less) built-in form**: a schema-qualified call (`public.count(…)`,
-/// `pg_catalog.lower(…)`) is treated as NotRead even if the final component
-/// collides with an allowlisted built-in — a qualified name is no longer the
-/// trusted unqualified built-in (it could resolve to a same-named user function),
-/// so we fail closed. (See [`function_name_is_read_safe`].)
+/// Names are matched only in an explicit `pg_catalog.<name>` form. Bare calls
+/// are refused because PostgreSQL overload resolution can choose a same-named
+/// function from another schema; non-`pg_catalog` qualified calls are user code.
+/// The production runtime additionally pins `search_path` to `pg_catalog` and
+/// doctor refuses extension-created overloads in that namespace.
 ///
 /// Deliberately EXCLUDED (⇒ NotRead), for the record: every `lo_*`
 /// (`lo_create`/`lo_creat`/`lowrite`/`lo_from_bytea`/`lo_put`/`lo_get`/
@@ -398,8 +400,9 @@ const READ_SAFE_FUNCTIONS: &[&str] = &[
     "character_length",
     "bit_length",
     "octet_length",
-    "substr",
-    "substring",
+    // `substr`/`substring` are intentionally omitted: sqlparser rewrites their
+    // function syntax into a special AST form that does not preserve enough
+    // qualification detail for this classifier to prove PostgreSQL resolution.
     "left",
     "right",
     "trim",
@@ -437,10 +440,8 @@ const READ_SAFE_FUNCTIONS: &[&str] = &[
     "like",
     "similar_to",
     // ---- coalesce / conditional / comparison ----
-    "coalesce",
-    "nullif",
-    "greatest",
-    "least",
+    // SQL special forms such as COALESCE/NULLIF/GREATEST/LEAST are omitted:
+    // sqlparser does not preserve a pg_catalog qualification for them.
     "num_nonnulls",
     "num_nulls",
     // ---- casting / type helpers (side-effect-free) ----
@@ -510,12 +511,9 @@ const READ_SAFE_FUNCTIONS: &[&str] = &[
     "jsonb_path_exists",
     "jsonb_path_match",
     "row_to_json",
-    "json_populate_record",
-    "jsonb_populate_record",
-    "json_to_record",
-    "jsonb_to_record",
-    "json_to_recordset",
-    "jsonb_to_recordset",
+    // Record-population/recordset functions are intentionally omitted. Their
+    // table-function column definitions can name a custom PostgreSQL type in an
+    // AST field that this generic expression walk cannot resolve safely.
     // ---- array read helpers ----
     "array_length",
     "array_dims",
@@ -553,33 +551,36 @@ const READ_SAFE_FUNCTIONS: &[&str] = &[
 /// Whether a function name resolved from an `Expr::Function` / table-valued
 /// function is on the read-safe allowlist ([`READ_SAFE_FUNCTIONS`]).
 ///
-/// Fail-closed rules:
-/// - a **schema-qualified** name (more than one identifier part, e.g.
-///   `public.writing_fn`, `pg_catalog.lower`) is NEVER read-safe — a qualified
-///   call is not the trusted unqualified built-in and could resolve to a
-///   same-named user function, so we deny it;
-/// - a bare name is read-safe iff it matches an allowlist entry
-///   case-insensitively;
-/// - anything else (empty/odd name) is not read-safe.
+/// Fail-closed rules: the name must be exactly `pg_catalog.<allowlisted-name>`;
+/// bare, user-schema, catalog-qualified, quoted-to-a-different-spelling, or odd
+/// names are refused.
 fn function_name_is_read_safe(name: &ObjectName) -> bool {
-    // A qualified name (schema.fn, catalog.schema.fn) is fail-closed NotRead.
-    if name.0.len() != 1 {
+    let [schema, function] = name.0.as_slice() else {
+        return false;
+    };
+    let (Some(schema), Some(function)) = (schema.as_ident(), function.as_ident()) else {
+        return false;
+    };
+    if !identifier_resolves_to(schema, "pg_catalog") {
         return false;
     }
-    let ident = match name.0[0].as_ident() {
-        Some(i) => i.value.as_str(),
-        // A non-identifier name part (e.g. an expression) is not a known built-in.
-        None => return false,
-    };
     READ_SAFE_FUNCTIONS
         .iter()
-        .any(|allowed| ident.eq_ignore_ascii_case(allowed))
+        .any(|allowed| identifier_resolves_to(function, allowed))
+}
+
+fn identifier_resolves_to(identifier: &sqlparser::ast::Ident, expected: &str) -> bool {
+    if identifier.quote_style.is_some() {
+        identifier.value == expected
+    } else {
+        identifier.value.eq_ignore_ascii_case(expected)
+    }
 }
 
 /// Whether EVERY function/operator/cast-invoked function referenced anywhere in
 /// `stmt`'s AST is read-safe.
 ///
-/// Two independent sweeps, both fail-closed:
+/// Two syntactic sweeps, both default-deny for the represented AST forms:
 /// 1. **Expression sweep** — [`visit_expressions`] runs the derived `Visit` walk
 ///    over the whole statement, invoking the closure on every [`Expr`]. For each
 ///    node we fail-closed on any construct that can invoke an ARBITRARY backing
@@ -590,35 +591,30 @@ fn function_name_is_read_safe(name: &ObjectName) -> bool {
 ///      `BinaryOperator::PGCustomBinaryOperator([...])`, or
 ///      `BinaryOperator::Custom(_)`) — a schema-qualified/custom operator is
 ///      backed by an arbitrary (possibly SECURITY DEFINER write) function, so it
-///      is NOT a trusted built-in. **Bare built-in operators stay read-safe**
-///      (arithmetic `+ - * / %`, `||`, bitwise/shift, comparison, logical,
-///      `LIKE`/`ILIKE`, `IS`, JSON/array `@> <@ ? -> …`, regex `~`, …), mirroring
-///      how a qualified function NAME already fails closed. sqlparser models
+///      is NOT a trusted built-in. Ordinary operator tokens are accepted only
+///      under the deployment contract: `search_path=pg_catalog`,
+///      schema-qualified base relations, compatible schemas, and an isolated
+///      privilege/search-path surface.
+///      sqlparser models
 ///      `OPERATOR(...)` in the PREFIX position as a Function named `OPERATOR`
 ///      (already caught by the function check); `UnaryOperator` has no
 ///      qualified/custom variant in this sqlparser, so unary is covered by the
 ///      built-in enum being closed — we still guard it for defence-in-depth;
-///    - `Expr::Cast` whose target type is a **schema-qualified** type name
-///      (`x::public.evil`, `CAST(x AS myschema.t)` → `DataType::Custom(name, …)`
-///      with a multi-part `name`) — a qualified user type invokes that type's
-///      input function, which can side-effect. **Bare built-in casts stay
-///      read-safe** (`x::int`, `x::text`, `x::timestamptz`, `x::jsonb`,
-///      `x::numeric`, …). We fail closed only on the *qualified* form because
-///      sqlparser also models some BARE built-in types (`inet`, `citext`) as
-///      `DataType::Custom`, so blocking every `Custom` would over-block a
-///      legitimate builtin read (see [`cast_target_type_is_read_safe`]);
+///    - `Expr::Cast` whose target is any custom/user-resolved type. Only parser-
+///      recognized built-in type nodes remain eligible; compatibility is
+///      intentionally sacrificed when the parser cannot prove the distinction;
 ///    - `Expr::Convert` (`CONVERT(x, <type>)`) and `Expr::TypedString` (the
 ///      type-literal syntax `xml '<a/>'`, `TEXT 'abc'`) each carry a cast target
 ///      `data_type` that likewise invokes that type's input function, so both are
 ///      routed through the SAME [`cast_target_type_is_read_safe`] guard (#115
-///      delta): a qualified/custom target fails closed, a bare builtin stays
-///      read-safe. `Expr::Convert`'s `USING charset` form (`data_type: None`)
+///      delta): a custom target fails closed; a parser-recognized builtin remains
+///      eligible. `Expr::Convert`'s `USING charset` form (`data_type: None`)
 ///      changes only the encoding, not the type, so it stays read-safe.
 ///
-///    Because the walk descends into nested expressions, subqueries, CTEs, JOIN
+///    Because the walk descends into nested expressions, subqueries, JOIN
 ///    `ON`, aggregate `FILTER`/`ORDER BY`, and function/operator ARGUMENTS, a
-///    write hidden as an argument (`lo_put(lo_create(0), …)`), inside a CTE /
-///    subquery, or behind a custom operator / qualified cast is caught. We
+///    write hidden as an argument (`lo_put(lo_create(0), …)`), inside a
+///    subquery, or behind a custom operator / custom cast is caught. We
 ///    short-circuit (`ControlFlow::Break`) on the first offender.
 /// 2. **Table-valued-function sweep** — table-valued function calls in
 ///    `FROM`/`JOIN` are table factors, NOT `Expr::Function` nodes, so the
@@ -626,9 +622,10 @@ fn function_name_is_read_safe(name: &ObjectName) -> bool {
 ///    expressions). [`statement_table_functions_all_read_safe`] walks the query
 ///    tree and checks each table-function name against the same allowlist.
 ///
-/// Returns `true` only if BOTH sweeps find no non-allowlisted construct.
+/// Returns `true` only if both sweeps find no non-allowlisted represented
+/// construct. It does not certify PostgreSQL-native resolution.
 fn statement_functions_all_read_safe(stmt: &Statement) -> bool {
-    // Sweep 1: every function name, custom/qualified operator, and qualified cast
+    // Sweep 1: every function name, custom/qualified operator, and custom cast
     // target (projection/WHERE/HAVING/args/…).
     let expr_ok = visit_expressions(stmt, |expr: &Expr| {
         let read_safe = match expr {
@@ -644,8 +641,8 @@ fn statement_functions_all_read_safe(stmt: &Statement) -> bool {
             // `CONVERT(x, <type>)` (`Expr::Convert`) carries the SAME kind of cast
             // target as `Expr::Cast` — it invokes that type's input function — so
             // route its `data_type` through the identical guard (#115 delta). A
-            // qualified/custom target (`CONVERT(x, public.evil)`) fails closed; a
-            // bare builtin (`CONVERT(x, int)`) stays read-safe. The `CONVERT(x USING
+            // custom target (`CONVERT(x, public.evil)`) fails closed; a parser-
+            // recognized builtin (`CONVERT(x, int)`) stays eligible. The `CONVERT(x USING
             // charset)` form has `data_type: None` (a charset change, no type input
             // fn) → read-safe.
             Expr::Convert {
@@ -658,7 +655,7 @@ fn statement_functions_all_read_safe(stmt: &Statement) -> bool {
             // A type-literal (`xml '<a/>'`, `TEXT 'abc'`, `TIMESTAMP '…'`) —
             // `Expr::TypedString` — invokes that type's input function too, so route
             // its `data_type` through the SAME guard (#115 delta). Builtin
-            // type-literals stay read-safe; a qualified/custom target would fail
+            // type-literals stay read-safe; a custom target would fail
             // closed (though the PG dialect does not parse a schema-qualified
             // type-literal to a `TypedString` — the string becomes an alias — this
             // is defense-in-depth, tighten-only).
@@ -685,12 +682,12 @@ fn statement_functions_all_read_safe(stmt: &Statement) -> bool {
 /// [`BinaryOperator::PGCustomBinaryOperator`] (the `a OPERATOR(schema.name) b`
 /// form) and [`BinaryOperator::Custom`] (a raw custom-operator token) are backed
 /// by an ARBITRARY function (possibly a SECURITY DEFINER write), so they are NOT
-/// trusted built-ins and make the statement NotRead. Every OTHER
-/// `BinaryOperator` variant is a language-level built-in (arithmetic, string
-/// concat, bitwise/shift, comparison, logical, regex/like, JSON/array operators)
-/// whose semantics are fixed and side-effect-free, so it stays read-safe. This
-/// mirrors how a qualified function NAME already fails closed while bare built-in
-/// names pass.
+/// trusted and make the statement NotRead. Other standard operator tokens remain
+/// admissible only as one part of the runtime contract: the proxy pins
+/// `search_path=pg_catalog`, the accepted language requires schema-qualified base
+/// relations, and deployment assessment must exclude incompatible types, casts,
+/// operator overloads, and opclasses.
+/// This syntactic function alone does not claim to resolve PostgreSQL semantics.
 fn binary_operator_is_read_safe(op: &BinaryOperator) -> bool {
     !matches!(
         op,
@@ -701,20 +698,10 @@ fn binary_operator_is_read_safe(op: &BinaryOperator) -> bool {
 /// Whether a `CAST`/`::` target data type is a trusted BUILT-IN type (so its
 /// input function is a fixed, side-effect-free built-in).
 ///
-/// Fail-closed on a **schema-qualified** custom type name
-/// ([`DataType::Custom`] whose `ObjectName` has more than one part, e.g.
-/// `public.evil`, `pg_catalog.int4`, `myschema.t`): a qualified user type
-/// invokes that type's input function, which can side-effect, so the statement
-/// is NotRead — mirroring the qualified-function-name policy.
-///
-/// A BARE (single-part) `DataType::Custom` stays read-safe: sqlparser models
-/// several BUILT-IN PostgreSQL types (`inet`, `citext`, and any type it does not
-/// special-case) as bare `Custom`, so failing closed on *every* `Custom` would
-/// over-block a legitimate builtin read. This conservative "qualified fails
-/// closed, bare stays open" split is exactly the acceptable fallback for the
-/// builtin-vs-user distinction, and it still pins the `schema.type` bypass. All
-/// the NON-`Custom` `DataType` variants (`Int`, `Text`, `Timestamp`, `JSONB`,
-/// `Numeric`, `Varchar`, …) are recognized built-ins and stay read-safe.
+/// Fail-closed on **every** [`DataType::Custom`]. `sqlparser` cannot distinguish
+/// a bare built-in it does not model from a user type, and the latter can invoke
+/// arbitrary input functions. Losing a few cast spellings is an intentional
+/// compatibility cost of the production read envelope.
 ///
 /// The check **unwraps the element type** of the array/wrapper `DataType`
 /// variants so an ARRAY cast to a qualified type — `x::public.evil[]` parses to
@@ -726,9 +713,7 @@ fn binary_operator_is_read_safe(op: &BinaryOperator) -> bool {
 /// yields) are fail-closed (not a recognized bare builtin), tighten-only.
 fn cast_target_type_is_read_safe(data_type: &DataType) -> bool {
     match data_type {
-        // Qualified custom type (`public.evil`) fails closed; bare (`inet`,
-        // `citext`, `mytype`) stays read-safe.
-        DataType::Custom(name, _) => name.0.len() == 1,
+        DataType::Custom(..) => false,
         // Array / wrapper types: recurse into the element type so a wrapped
         // qualified custom (`public.evil[]`, `ARRAY<public.evil>`,
         // `Nullable(public.evil)`) is caught. `Array(None)` has no element type
@@ -768,8 +753,8 @@ fn statement_table_functions_all_read_safe(stmt: &Statement) -> bool {
     }
 }
 
-/// Recursively require every table-valued function name in a `Query` (its CTEs
-/// and body) to be read-safe.
+/// Recursively require every table-valued function name in a `Query` to be
+/// read-safe. CTE-bearing queries are rejected separately.
 fn query_table_functions_all_read_safe(query: &Query) -> bool {
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
@@ -849,11 +834,10 @@ fn table_factor_functions_all_read_safe(factor: &TableFactor) -> bool {
     }
 }
 
-/// Whether a `Query` (a SELECT, possibly with a WITH clause) is read-only.
+/// Whether a `Query` belongs to the supported read subset.
 ///
-/// Rejects data-modifying CTEs by recursively requiring every CTE body to be a
-/// read-only query, and requires the top-level set expression to be a
-/// SELECT/VALUES (not an `INSERT … RETURNING`-style body).
+/// All CTEs are refused; the top-level set expression must be SELECT/VALUES (not
+/// an `INSERT … RETURNING`-style body).
 fn query_is_read_only(query: &Query) -> bool {
     // FIX 2 (#115): a row-lock clause (`FOR UPDATE` / `FOR SHARE`, incl. their
     // `OF …`/`NOWAIT`/`SKIP LOCKED` variants) acquires REAL locks on the primary
@@ -861,17 +845,15 @@ fn query_is_read_only(query: &Query) -> bool {
     // lock clause. (sqlparser's PostgreSQL dialect only parses `FOR UPDATE`/`FOR
     // SHARE`; `FOR NO KEY UPDATE` / `FOR KEY SHARE` fail to parse and are already
     // fail-closed NotRead upstream.) This check runs at every recursion level, so
-    // a lock buried in a CTE body or a derived subquery is caught too.
+    // a lock buried in a derived subquery is caught too.
     if !query.locks.is_empty() {
         return false;
     }
-    // Any CTE that itself contains a write makes the whole query not-read.
-    if let Some(with) = &query.with {
-        for cte in &with.cte_tables {
-            if !query_is_read_only(&cte.query) {
-                return false;
-            }
-        }
+    // The production read language deliberately omits CTE name resolution. A
+    // generic parser cannot distinguish an unqualified CTE reference from an
+    // unqualified user relation without reproducing PostgreSQL scope rules.
+    if query.with.is_some() {
+        return false;
     }
     set_expr_is_read_only(&query.body)
 }
@@ -882,6 +864,23 @@ fn set_expr_is_read_only(body: &SetExpr) -> bool {
         SetExpr::Select(select) => {
             // A SELECT … INTO writes a new table — not a read.
             if select.into.is_some() {
+                return false;
+            }
+            // `sqlparser` represents PostgreSQL's generic user-type literal
+            // syntax (`mytype 'value'`, including qualified/quoted type names)
+            // as an expression with a *single-quoted alias*, not as a cast or
+            // `Expr::TypedString`. PostgreSQL instead resolves `mytype` as a
+            // type and invokes its input function. Deny every such projection;
+            // this intentionally sacrifices the generic parser's string-alias
+            // spelling so a side-effecting type input function cannot bypass
+            // the DataType::Custom guard.
+            if select.projection.iter().any(|item| {
+                matches!(
+                    item,
+                    SelectItem::ExprWithAlias { alias, .. }
+                        if alias.quote_style == Some('\'')
+                )
+            }) {
                 return false;
             }
             // Guard against `SELECT … FROM` over a data-modifying sub-target
@@ -902,7 +901,8 @@ fn set_expr_is_read_only(body: &SetExpr) -> bool {
         SetExpr::SetOperation { left, right, .. } => {
             set_expr_is_read_only(left) && set_expr_is_read_only(right)
         }
-        SetExpr::Values(_) | SetExpr::Table(_) => true,
+        SetExpr::Values(_) => true,
+        SetExpr::Table(_) => false,
         // INSERT/UPDATE/DELETE/MERGE as a set-expr body are writes.
         SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_) => false,
     }
@@ -912,6 +912,15 @@ fn set_expr_is_read_only(body: &SetExpr) -> bool {
 /// checked recursively; plain tables/functions are reads.
 fn table_factor_is_read_only(factor: &TableFactor) -> bool {
     match factor {
+        // Base relations must be schema-qualified. This lets the production
+        // runtime remove user schemas from search_path, closing function and
+        // operator shadowing without making ordinary table reads ambiguous.
+        TableFactor::Table {
+            name, args: None, ..
+        } => name.0.len() == 2,
+        // Function-form table factors are independently constrained to explicit
+        // pg_catalog allowlist entries by the function sweep.
+        TableFactor::Table { args: Some(_), .. } | TableFactor::Function { .. } => true,
         TableFactor::Derived { subquery, .. } => query_is_read_only(subquery),
         TableFactor::NestedJoin {
             table_with_joins, ..
@@ -924,8 +933,8 @@ fn table_factor_is_read_only(factor: &TableFactor) -> bool {
                 .iter()
                 .all(|j| table_factor_is_read_only(&j.relation))
         }
-        // Plain table names, table functions, UNNEST, JSON_TABLE, pivots etc.
-        // are read targets in a SELECT context.
+        // UNNEST/JSON_TABLE/pivots carry expressions already checked by the
+        // expression sweep and introduce no user-resolved relation name.
         _ => true,
     }
 }

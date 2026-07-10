@@ -15,7 +15,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::RowIdentity;
 use crate::inverse::InverseKind;
+use crate::pk_checksum::PkTuple;
 
 /// One relation's per-op-type in-txn change footprint, measured from the
 /// `pg_stat_xact_n_tup_{ins,upd,del}` deltas (SPEC §4).
@@ -25,7 +27,7 @@ use crate::inverse::InverseKind;
 /// the apply sees `del`/`upd` is the **data-loss direction** and must abort —
 /// even when the *total* matches (an INSERT-of-N prediction satisfied by a DELETE
 /// of N pre-existing rows). Collapsing to a single total discards op-type and is
-/// the exact catastrophic false-negative this struct exists to close.
+/// a destructive mismatch this structure preserves enough information to detect.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpCounts {
     /// Rows inserted in the relation within the txn (`pg_stat_xact_n_tup_ins`).
@@ -72,6 +74,12 @@ pub struct Affected {
     pub cascade_by_table: BTreeMap<String, u64>,
     /// Per-table affected-PK-set checksum (`"sha256:…"`); see SPEC §10.2.
     pub pk_set_checksum: BTreeMap<String, String>,
+    /// The actual, sorted typed primary-key set observed by rehearsal, per table.
+    /// This is the exact-set approval payload; unlike a checksum it can be shown to
+    /// an operator and durably bound into a signed grant. Older records default to
+    /// an empty map and therefore cannot authorize exact-set write mode.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exact_pk_set_by_table: BTreeMap<String, Vec<PkTuple>>,
     /// The **full** per-relation, **per-op-type** in-txn change footprint the
     /// dry-run measured via `pg_stat_xact_n_tup_{ins,upd,del}` deltas (SPEC §4) —
     /// the target, every cascade child, **and every relation a fired trigger wrote
@@ -79,10 +87,9 @@ pub struct Affected {
     /// apply reconciles its own `pg_stat_xact_*` deltas against, **per op channel**
     /// ([`OpCounts`]): a write to a relation **not** in this map, **more** changes
     /// of any op type than recorded here, or **any** op type the prediction did not
-    /// have (e.g. a `del` on an `ins`-only relation), is drift and aborts. It is the
-    /// apply-time "0 catastrophic data-loss FN by construction" mechanism — and it
-    /// is op-type-aware so an INSERT-of-N prediction can NOT be silently satisfied
-    /// by a DELETE of N pre-existing rows (same total, opposite, destructive op).
+    /// have (e.g. a `del` on an `ins`-only relation), is drift and aborts. It is
+    /// op-type-aware so an INSERT-of-N prediction cannot be silently satisfied by
+    /// a DELETE of N pre-existing rows (same total, opposite, destructive op).
     ///
     /// `#[serde(default)]` keeps the §10.1 wire contract backward-compatible: an
     /// older record without this field deserializes to an empty map (a guarded
@@ -210,6 +217,11 @@ pub struct BlastRadius {
     /// binary's** pass criterion, not a `clone-orchestrator` gate (no ceiling
     /// enforcement exists here — the field is informational on this path).
     pub staleness_lsn_bytes: u64,
+    /// Catalog identity/fingerprint of the exact target observed during
+    /// rehearsal. Served experimental writes require this and compare it under
+    /// a relation lock on the primary before mutation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_identity: Option<RowIdentity>,
     /// The rows this write would affect (see [`Affected`]).
     pub affected: Affected,
     /// Triggers the write would fire.
@@ -515,10 +527,12 @@ mod tests {
             proposal_id: "p".into(),
             clone_lsn: "0/0".into(),
             staleness_lsn_bytes: 0,
+            target_identity: None,
             affected: Affected {
                 by_table: BTreeMap::new(),
                 cascade_by_table: BTreeMap::new(),
                 pk_set_checksum: BTreeMap::new(),
+                exact_pk_set_by_table: BTreeMap::new(),
                 effect_by_table: effect,
                 total_rows: 10,
             },
@@ -546,10 +560,12 @@ mod tests {
             proposal_id: "p".into(),
             clone_lsn: "0/0".into(),
             staleness_lsn_bytes: 0,
+            target_identity: None,
             affected: Affected {
                 by_table: BTreeMap::new(),
                 cascade_by_table: BTreeMap::new(),
                 pk_set_checksum: BTreeMap::new(),
+                exact_pk_set_by_table: BTreeMap::new(),
                 effect_by_table: effect,
                 total_rows: 100,
             },

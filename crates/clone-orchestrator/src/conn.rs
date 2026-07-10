@@ -1,41 +1,35 @@
-//! Real-PG18 connection seams for the dry-run + guarded-apply engines (SPEC §4,
-//! §10.1, §12). **Behind the `pg` feature.**
+//! PostgreSQL connection Adapters for rehearsal, guarded apply, and revert.
+//! **Behind the `pg` feature.**
 //!
 //! The engines ([`crate::dry_run`], [`crate::apply`], [`crate::revert`]) are
 //! DB-free: they own the *ordering and the guard decisions* and drive a
 //! connection trait ([`Rehearsal`], [`ApplyConn`], [`RevertConn`]) that owns the
-//! SQL. This module is the **one** production-grade implementation of those
-//! traits against real PostgreSQL 18 — lifted verbatim from the former
-//! `tests/common/mod.rs` ([`PgRehearsal`]) and `tests/apply_grant_it.rs`
-//! ([`PgApplyConn`] / [`PgRevertConn`]) so the integration tests and
-//! `pgb-applyd` share a single impl (no second, unproven copy that could mis-read
-//! a PK or skip a pre-image column — that would silently break reversibility
-//! while looking green).
+//! SQL. Integration tests and `pgb-applyd` share this implementation so catalog
+//! identity, capture, generated SQL, and revert do not drift between test and
+//! served paths. Its presence is not a production-write qualification.
 //!
-//! # MVP scope (the #1 risk — honored here)
-//! [`PgApplyConn`] / [`PgRevertConn`] are constrained to the **single-`int4`-PK
-//! `UPDATE`/`DELETE`** shape. The PK *width/cardinality* is the coverage limit; the
-//! *columns* are NOT (S5 #75). For an `UPDATE`, the apply captures the pre-image of
-//! **exactly the SET-clause columns** the write mutates (parsed from the forward
-//! SQL) and the revert restores exactly those — so a write to ANY column is
-//! genuinely reversible, not a silent un-revertable commit. For a `DELETE`, the
-//! full row image is captured (whole-row re-insert). A wider/composite PK
-//! (`int8`/`text`/`uuid`/multi-col) or a column type the capture cannot restore
-//! losslessly is gated out **cleanly at dry-run** by
-//! [`PgRehearsal::certify_apply_shape`] (`NOT_REHEARSABLE`, no panic);
-//! defense-in-depth, the guarded-apply step-8b column-coverage guard aborts an
-//! uncaptured written column before commit. [`PgRehearsal`] is generic (it measures
-//! whatever the rehearsal touches); only the *apply* conn is shape-constrained.
+//! # Served v0.1 scope
+//! The catalog-backed gate admits only the Exact-key Certified Write Envelope:
+//! one ordinary heap table, one sole `int4` primary key (using its actual quoted
+//! catalog name), literal-key `UPDATE`/`DELETE`, full-row pre-images, and the
+//! relation/constraint/type exclusions in `capabilities.json`. PK updates,
+//! triggers, cascades, RLS, partitions, generated/identity columns, secondary
+//! indexes, and unsupported types are refused before candidate execution. The
+//! lower-level traits retain broader measurement fields for tests/future work;
+//! those fields do not expand the served envelope.
 
 use std::collections::BTreeMap;
 
 use postgres::error::SqlState;
 use postgres::types::Type;
 use postgres::{Client, Row, Transaction};
+use sha2::{Digest, Sha256};
 
 use pgb_core::blast_radius::{ConstraintViolation, OpCounts};
 use pgb_core::inverse::ImageValue;
-use pgb_core::{Clock, LockHeld, LockMode, PkSetBuilder, PkTuple, PkValue, TriggerFired};
+use pgb_core::{
+    Clock, LockHeld, LockMode, PkSetBuilder, PkTuple, PkValue, RowIdentity, TriggerFired,
+};
 
 use crate::Volatility;
 use crate::apply::{ApplyConn, ApplyError, CapturedRow, ForwardResult, RelationChange};
@@ -54,13 +48,359 @@ enum PkShape {
     Other,
 }
 
+/// Deep catalog-derived target Module used by certification, capture, and
+/// recovery. It resolves the SQL target through PostgreSQL itself, then keeps the
+/// exact catalog spellings together as one [`RowIdentity`].
+#[derive(Debug, Clone)]
+struct CertifiedTarget(RowIdentity);
+
+impl CertifiedTarget {
+    /// Resolve the supported single-int4 primary-key shape. `Ok(None)` means the
+    /// relation exists but is PK-less; callers preserve the dedicated PK-less
+    /// refusal. Everything else fails closed before candidate execution.
+    fn resolve(client: &mut Client, relation: &str) -> Result<Option<Self>, String> {
+        let catalog_relation = client
+            .query_opt(
+                r#"
+                SELECT n.nspname, c.relname, c.oid
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.oid = to_regclass($1)
+                "#,
+                &[&relation],
+            )
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                format!("target relation `{relation}` does not resolve in pg_catalog")
+            })?;
+        let schema: String = catalog_relation.get(0);
+        let table: String = catalog_relation.get(1);
+        let relation_oid: u32 = catalog_relation.get(2);
+        let keys = client
+            .query(
+                r#"
+                SELECT a.attname, t.typname, a.attnum, a.atttypid
+                FROM pg_index i
+                JOIN pg_class c ON c.oid = i.indrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
+                JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
+                JOIN pg_type t ON t.oid = a.atttypid
+                WHERE n.nspname = $1 AND c.relname = $2 AND i.indisprimary
+                ORDER BY k.ord
+                "#,
+                &[&schema, &table],
+            )
+            .map_err(|e| e.to_string())?;
+        match keys.as_slice() {
+            [] => Ok(None),
+            [key] if key.get::<_, String>(1) == "int4" => {
+                let fingerprint = catalog_fingerprint(client, relation_oid)?;
+                Ok(Some(CertifiedTarget(
+                    RowIdentity::new(schema, table, key.get::<_, String>(0)).with_catalog_identity(
+                        relation_oid,
+                        key.get::<_, i16>(2),
+                        key.get::<_, u32>(3),
+                        fingerprint,
+                    ),
+                )))
+            }
+            _ => Err(format!(
+                "target relation `{relation}` does not have exactly one int4 primary-key column"
+            )),
+        }
+    }
+
+    fn identity(&self) -> &RowIdentity {
+        &self.0
+    }
+
+    /// Certify the deliberately tiny experimental write envelope. Every catalog
+    /// fact is resolved before candidate execution; unknown/error is refusal.
+    fn certify_envelope(
+        client: &mut Client,
+        statement: &str,
+        kind: WriteKind,
+        relation: &str,
+    ) -> Result<Self, String> {
+        let target = Self::resolve(client, relation)?.ok_or_else(|| {
+            format!("target relation `{relation}` has no primary key (no ctid fallback)")
+        })?;
+        let shape = crate::write_envelope::certify_write_shape(statement, kind, target.identity())?;
+        if shape.exact_keys().is_empty() {
+            return Err("certified exact primary-key set is empty".into());
+        }
+        if kind == WriteKind::Update && shape.written_columns().is_empty() {
+            return Err("certified UPDATE has no literal assignments".into());
+        }
+        target.certify_catalog_posture(client, shape.written_columns())?;
+        Ok(target)
+    }
+
+    fn certify_catalog_posture(
+        &self,
+        client: &mut Client,
+        written_columns: &[String],
+    ) -> Result<(), String> {
+        let identity = self.identity();
+        let facts = client
+            .query_opt(
+                r#"
+                SELECT
+                    c.relkind::text,
+                    c.relpersistence::text,
+                    COALESCE(am.amname, ''),
+                    c.relispartition,
+                    c.relrowsecurity,
+                    c.relforcerowsecurity,
+                    EXISTS (
+                        SELECT 1 FROM pg_inherits i
+                        WHERE i.inhrelid = c.oid OR i.inhparent = c.oid
+                    ) AS has_inheritance,
+                    EXISTS (
+                        SELECT 1 FROM pg_trigger t
+                        WHERE t.tgrelid = c.oid AND NOT t.tgisinternal
+                    ) AS has_user_triggers,
+                    EXISTS (
+                        SELECT 1 FROM pg_rewrite r
+                        WHERE r.ev_class = c.oid AND r.rulename <> '_RETURN'
+                    ) AS has_rules,
+                    EXISTS (
+                        SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid
+                    ) AS has_policies,
+                    EXISTS (
+                        SELECT 1 FROM pg_attribute a
+                        WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                          AND (a.attgenerated <> '' OR a.attidentity <> '')
+                    ) AS has_generated_or_identity,
+                    EXISTS (
+                        SELECT 1 FROM pg_constraint con
+                        WHERE con.contype = 'f'
+                          AND (con.conrelid = c.oid OR con.confrelid = c.oid)
+                          AND (con.confupdtype IN ('c','n','d')
+                            OR con.confdeltype IN ('c','n','d'))
+                    ) AS has_mutating_referential_actions,
+                    EXISTS (
+                        SELECT 1 FROM pg_constraint con
+                        WHERE con.conrelid = c.oid AND con.contype IN ('c','x')
+                    ) AS has_check_or_exclusion_constraints,
+                    EXISTS (
+                        SELECT 1 FROM pg_index i
+                        WHERE i.indrelid = c.oid
+                          AND (i.indexprs IS NOT NULL OR i.indpred IS NOT NULL)
+                    ) AS has_expression_or_partial_indexes,
+                    EXISTS (
+                        SELECT 1 FROM pg_index i
+                        WHERE i.indrelid = c.oid AND NOT i.indisprimary
+                    ) AS has_secondary_indexes
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                LEFT JOIN pg_am am ON am.oid = c.relam
+                WHERE n.nspname = $1 AND c.relname = $2
+                "#,
+                &[&identity.schema(), &identity.table()],
+            )
+            .map_err(|error| format!("cannot resolve certified catalog posture: {error}"))?
+            .ok_or_else(|| {
+                format!(
+                    "catalog-certified relation {} no longer resolves",
+                    identity.qualified_sql()
+                )
+            })?;
+
+        let relkind: String = facts.get(0);
+        let persistence: String = facts.get(1);
+        let table_access_method: String = facts.get(2);
+        let is_partition: bool = facts.get(3);
+        let rls: bool = facts.get(4);
+        let force_rls: bool = facts.get(5);
+        let inheritance: bool = facts.get(6);
+        let triggers: bool = facts.get(7);
+        let rules: bool = facts.get(8);
+        let policies: bool = facts.get(9);
+        let generated_or_identity: bool = facts.get(10);
+        let mutating_referential_actions: bool = facts.get(11);
+        let check_or_exclusion_constraints: bool = facts.get(12);
+        let expression_or_partial_indexes: bool = facts.get(13);
+        let secondary_indexes: bool = facts.get(14);
+
+        if relkind != "r" || persistence != "p" {
+            return Err(format!(
+                "{} is not an ordinary permanent table (relkind={relkind}, relpersistence={persistence})",
+                identity.qualified_sql()
+            ));
+        }
+        if table_access_method != "heap" {
+            return Err(format!(
+                "custom table access method `{table_access_method}` is outside the certified write envelope"
+            ));
+        }
+        if is_partition || inheritance {
+            return Err(
+                "partitions and table inheritance are outside the certified write envelope".into(),
+            );
+        }
+        if triggers {
+            return Err(
+                "tables with user triggers are outside the certified write envelope".into(),
+            );
+        }
+        if rules {
+            return Err(
+                "tables with rewrite rules are outside the certified write envelope".into(),
+            );
+        }
+        if rls || force_rls || policies {
+            return Err(
+                "row-level security tables/policies are outside the certified write envelope"
+                    .into(),
+            );
+        }
+        if generated_or_identity {
+            return Err(
+                "generated or identity columns are outside the certified write envelope".into(),
+            );
+        }
+        if mutating_referential_actions {
+            return Err("foreign-key CASCADE/SET NULL/SET DEFAULT actions are outside the certified write envelope".into());
+        }
+        if check_or_exclusion_constraints {
+            return Err(
+                "CHECK and exclusion constraints are outside the certified write envelope".into(),
+            );
+        }
+        if expression_or_partial_indexes || secondary_indexes {
+            return Err(
+                "secondary, expression, and partial indexes are outside the certified write envelope"
+                    .into(),
+            );
+        }
+
+        let columns = client
+            .query(
+                r#"
+                SELECT a.attname, t.typname
+                FROM pg_attribute a
+                JOIN pg_class c ON c.oid = a.attrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                JOIN pg_type t ON t.oid = a.atttypid
+                WHERE n.nspname = $1 AND c.relname = $2
+                  AND a.attnum > 0 AND NOT a.attisdropped
+                ORDER BY a.attnum
+                "#,
+                &[&identity.schema(), &identity.table()],
+            )
+            .map_err(|error| format!("cannot resolve full-row column types: {error}"))?;
+        if columns.is_empty() {
+            return Err("target has no resolvable user columns".into());
+        }
+        for written in written_columns {
+            if !columns
+                .iter()
+                .any(|row| row.get::<_, String>(0) == *written)
+            {
+                return Err(format!(
+                    "UPDATE assignment column `{written}` does not resolve in pg_catalog"
+                ));
+            }
+        }
+        let unsupported: Vec<String> = columns
+            .iter()
+            .filter_map(|row| {
+                let name: String = row.get(0);
+                let kind: String = row.get(1);
+                (!matches!(
+                    kind.as_str(),
+                    "int2" | "int4" | "int8" | "text" | "varchar" | "bpchar" | "name" | "bytea"
+                ))
+                .then_some(format!("{name}:{kind}"))
+            })
+            .collect();
+        if !unsupported.is_empty() {
+            return Err(format!(
+                "full-row pre-image contains unsupported column types {unsupported:?}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic fingerprint of the relation shape and every executable
+/// dependency that can affect an UPDATE/DELETE. OID/attnum/type are also stored
+/// explicitly on [`RowIdentity`]; hashing the ordered catalog descriptions catches
+/// in-place schema changes that preserve the relation OID.
+fn catalog_fingerprint(client: &mut Client, relation_oid: u32) -> Result<String, String> {
+    let mut hasher = Sha256::new();
+    let relation = client
+        .query_one(
+            "SELECT c.relkind::text, c.relpersistence::text, c.relam, \
+                    c.relrowsecurity, c.relforcerowsecurity, c.relispartition \
+             FROM pg_class c WHERE c.oid = $1",
+            &[&relation_oid],
+        )
+        .map_err(|error| error.to_string())?;
+    absorb_catalog(&mut hasher, &relation.get::<_, String>(0));
+    absorb_catalog(&mut hasher, &relation.get::<_, String>(1));
+    hasher.update(relation.get::<_, u32>(2).to_be_bytes());
+    for value in [
+        relation.get::<_, bool>(3),
+        relation.get::<_, bool>(4),
+        relation.get::<_, bool>(5),
+    ] {
+        hasher.update([u8::from(value)]);
+    }
+
+    for row in client
+        .query(
+            "SELECT attnum, attname, atttypid, atttypmod, attcollation, attnotnull, \
+                    attgenerated::text, attidentity::text \
+             FROM pg_attribute WHERE attrelid = $1 AND attnum > 0 AND NOT attisdropped \
+             ORDER BY attnum",
+            &[&relation_oid],
+        )
+        .map_err(|error| error.to_string())?
+    {
+        hasher.update(row.get::<_, i16>(0).to_be_bytes());
+        absorb_catalog(&mut hasher, &row.get::<_, String>(1));
+        hasher.update(row.get::<_, u32>(2).to_be_bytes());
+        hasher.update(row.get::<_, i32>(3).to_be_bytes());
+        hasher.update(row.get::<_, u32>(4).to_be_bytes());
+        hasher.update([u8::from(row.get::<_, bool>(5))]);
+        absorb_catalog(&mut hasher, &row.get::<_, String>(6));
+        absorb_catalog(&mut hasher, &row.get::<_, String>(7));
+    }
+    for query in [
+        "SELECT contype::text || ':' || pg_get_constraintdef(oid, true) \
+         FROM pg_constraint WHERE conrelid = $1 OR confrelid = $1 ORDER BY oid",
+        "SELECT pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid = $1 ORDER BY indexrelid",
+        "SELECT pg_get_triggerdef(oid, true) FROM pg_trigger \
+         WHERE tgrelid = $1 AND NOT tgisinternal ORDER BY oid",
+        "SELECT pg_get_ruledef(oid, true) FROM pg_rewrite \
+         WHERE ev_class = $1 AND rulename <> '_RETURN' ORDER BY oid",
+    ] {
+        for row in client
+            .query(query, &[&relation_oid])
+            .map_err(|error| error.to_string())?
+        {
+            absorb_catalog(&mut hasher, &row.get::<_, String>(0));
+        }
+    }
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+}
+
+fn absorb_catalog(hasher: &mut Sha256, value: &str) {
+    hasher.update((value.len() as u64).to_be_bytes());
+    hasher.update(value.as_bytes());
+}
+
 // ===========================================================================
 //  PgRehearsal — the §12 baseline in-txn rehearsal (clone.provider: none).
 // ===========================================================================
 
-/// The real, in-txn baseline [`Rehearsal`] (SPEC §12). Owns a connection; each
-/// `rehearse` opens a txn, measures the §10.1 blast radius, and **always rolls
-/// back** so nothing is persisted.
+/// The Development in-transaction baseline [`Rehearsal`]. Each `rehearse` opens
+/// a transaction, measures runtime facts, and requests rollback. Ordinary
+/// transactional table changes are undone; sequence, remote, filesystem, and
+/// other external/non-transactional effects are not recalled by rollback.
 ///
 /// What it measures, all inside the rolled-back txn:
 /// - affected-PK set of the target (via `RETURNING <pk cols>`) → `core` checksum;
@@ -150,27 +490,11 @@ impl<'c, C: Clock> PgRehearsal<'c, C> {
     /// - [`PkShape::Other`] — a composite PK, or a single PK of a wider type
     ///   (`int8`/`text`/`uuid`/…) the apply path cannot reversibly carry.
     fn target_pk_int4_shape(&mut self, relation: &str) -> Result<PkShape, String> {
-        let (schema, table) = split_relation(relation);
-        let rows = self
-            .client
-            .query(
-                r#"
-                SELECT t.typname
-                FROM pg_index i
-                JOIN pg_class c   ON c.oid = i.indrelid
-                JOIN pg_namespace n ON n.oid = c.relnamespace
-                JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey)
-                JOIN pg_type t ON t.oid = a.atttypid
-                WHERE n.nspname = $1 AND c.relname = $2 AND i.indisprimary
-                ORDER BY array_position(i.indkey, a.attnum)
-                "#,
-                &[&schema, &table],
-            )
-            .map_err(|e| e.to_string())?;
-        match rows.len() {
-            0 => Ok(PkShape::NoPk),
-            1 if rows[0].get::<_, String>(0) == "int4" => Ok(PkShape::SingleInt4),
-            _ => Ok(PkShape::Other),
+        match CertifiedTarget::resolve(self.client, relation) {
+            Ok(Some(_)) => Ok(PkShape::SingleInt4),
+            Ok(None) => Ok(PkShape::NoPk),
+            Err(e) if e.contains("does not have exactly one int4") => Ok(PkShape::Other),
+            Err(e) => Err(e),
         }
     }
 
@@ -185,33 +509,13 @@ impl<'c, C: Clock> PgRehearsal<'c, C> {
     /// guard respectively, so the gate need not (and must not, without an
     /// unambiguous single PK column) fire here.
     fn single_pk_column_name(&mut self, relation: &str) -> Option<String> {
-        let cols = self.pk_column_names(relation).ok()?;
-        match cols.as_slice() {
-            [single] => Some(single.clone()),
-            _ => None,
-        }
-    }
-
-    /// All primary-key column names of `relation`, in key order (`pg_index`/
-    /// `pg_attribute` read only).
-    fn pk_column_names(&mut self, relation: &str) -> Result<Vec<String>, String> {
-        let (schema, table) = split_relation(relation);
-        let rows = self
-            .client
-            .query(
-                r#"
-                SELECT a.attname
-                FROM pg_index i
-                JOIN pg_class c   ON c.oid = i.indrelid
-                JOIN pg_namespace n ON n.oid = c.relnamespace
-                JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey)
-                WHERE n.nspname = $1 AND c.relname = $2 AND i.indisprimary
-                ORDER BY array_position(i.indkey, a.attnum)
-                "#,
-                &[&schema, &table],
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(rows.iter().map(|r| r.get::<_, String>(0)).collect())
+        Some(
+            CertifiedTarget::resolve(self.client, relation)
+                .ok()??
+                .identity()
+                .key_column()
+                .to_string(),
+        )
     }
 
     /// Of `columns`, those on `relation` whose type the MVP reversible-capture does
@@ -257,6 +561,13 @@ impl<'c, C: Clock> PgRehearsal<'c, C> {
 }
 
 impl<C: Clock> Rehearsal for PgRehearsal<'_, C> {
+    fn certified_row_identity(&mut self, target_relation: &str) -> Option<RowIdentity> {
+        CertifiedTarget::resolve(self.client, target_relation)
+            .ok()
+            .flatten()
+            .map(|target| target.0)
+    }
+
     fn volatility_of(&mut self, name: &str) -> Volatility {
         match self.resolve_provolatile(name) {
             Ok(v) => v,
@@ -294,6 +605,19 @@ impl<C: Clock> Rehearsal for PgRehearsal<'_, C> {
             }
         }
 
+        // The grant-bound rehearsal path opts into the tiny experimental write
+        // envelope. Plain exploratory preview keeps the broader measurement path,
+        // but cannot produce a grant/apply without passing this same certification.
+        if self.gate_self_determined {
+            return CertifiedTarget::certify_envelope(
+                self.client,
+                statement,
+                kind,
+                target_relation,
+            )
+            .err();
+        }
+
         // (b) For an UPDATE, every SET-clause column must be losslessly capturable
         //     (so the typed-inverse can restore it byte-for-byte). A non-plain SET
         //     target or an unsupported column type is refused here, fail-closed.
@@ -307,6 +631,14 @@ impl<C: Clock> Rehearsal for PgRehearsal<'_, C> {
                     ));
                 }
             };
+            if let Some(pk) = self.single_pk_column_name(target_relation)
+                && set_cols.iter().any(|column| column == &pk)
+            {
+                return Some(format!(
+                    "UPDATE assigns to primary-key column `{pk}` on `{target_relation}` — \
+                     primary-key mutation is outside the certified write envelope"
+                ));
+            }
             match self.uncapturable_columns(target_relation, &set_cols) {
                 Ok(bad) if !bad.is_empty() => {
                     return Some(format!(
@@ -400,25 +732,19 @@ impl<C: Clock> Rehearsal for PgRehearsal<'_, C> {
 //  PgApplyConn — the focused single-int-PK UPDATE/DELETE apply conn (#66 MVP).
 // ===========================================================================
 
-/// The real-PG18 [`ApplyConn`] for the guarded-apply engine, constrained to the
-/// **single-integer-PK `UPDATE`/`DELETE`** shape (the MVP scope #66 already proves
-/// end-to-end). The engine owns the §4 ordering + guard decisions; this conn owns
-/// the SQL run inside ONE apply txn.
+/// PostgreSQL [`ApplyConn`] for the guarded-apply engine. The served caller first
+/// applies the catalog-backed Exact-key Certified Write Envelope. The engine owns
+/// ordering and guard decisions; this Adapter owns SQL inside one apply transaction.
 ///
-/// # Column-coverage (S5 #75)
-/// The typed-inverse must restore **every column the write actually mutates**. For
-/// an `UPDATE` this conn parses the **SET-clause target columns** out of
-/// `forward_sql` and captures the pre-image of exactly those columns (+ the PK) by
-/// name — so a `SET notes = …` is genuinely reversible, not a silent FN that
-/// captured only a hardcoded `(owner, balance)`. For a `DELETE` it captures the
-/// **full row image** (every column from `pg_attribute`) so the re-insert restores
-/// the whole row. If the SET targets cannot be parsed (a non-plain-column
-/// assignment, e.g. `SET (a,b)=(…)` or a sub-select tuple), the apply **fails
-/// closed** ([`ApplyError::Backend`]) rather than commit an incompletely-captured
-/// write.
+/// # Full-row pre-images
+/// Both `UPDATE` and `DELETE` capture every restorable target column discovered
+/// through `pg_attribute`, using the actual catalog-derived key name. The separate
+/// `written_columns` set lets the engine verify coverage and refuse primary-key
+/// mutation. Unsupported types and non-literal/non-plain assignments are rejected
+/// by envelope certification before forward execution.
 ///
-/// `forward_sql` is the exact write (e.g. `UPDATE … SET balance = 0 WHERE
-/// id % 2 = 0`); `where_sql` is its predicate, used to recompute the affected-PK
+/// `forward_sql` is the exact certified write (for example, an `UPDATE` with a
+/// literal PK `IN` list); `where_sql` is its predicate, used to recompute the affected-PK
 /// set inside the txn (the apply-time drift re-check) and to capture pre-images.
 pub struct PgApplyConn<'a> {
     client: &'a mut Client,
@@ -449,8 +775,7 @@ impl<'a> PgApplyConn<'a> {
     /// The full ordered column list of `relation` from `pg_attribute` (live,
     /// dropped/system columns excluded). Used to capture a DELETE's full-row
     /// pre-image so the re-insert restores every column.
-    fn all_columns(&mut self, relation: &str) -> Result<Vec<String>, ApplyError> {
-        let (schema, table) = split_relation(relation);
+    fn all_columns(&mut self, target: &RowIdentity) -> Result<Vec<String>, ApplyError> {
         let rows = self
             .client
             .query(
@@ -463,7 +788,7 @@ impl<'a> PgApplyConn<'a> {
                   AND a.attnum > 0 AND NOT a.attisdropped
                 ORDER BY a.attnum
                 "#,
-                &[&schema, &table],
+                &[&target.schema(), &target.table()],
             )
             .map_err(|e| ApplyError::Backend(e.to_string()))?;
         Ok(rows.iter().map(|r| r.get::<_, String>(0)).collect())
@@ -565,59 +890,86 @@ impl ApplyConn for PgApplyConn<'_> {
         // is pinned by the immutable PK before the apply txn opens. A
         // `pg_index`/`pg_attribute` read; the candidate is never executed. `None`
         // for a composite/absent PK (refused upstream).
-        let (schema, table) = split_relation(relation);
-        let rows = self
-            .client
-            .query(
-                r#"
-                SELECT a.attname
-                FROM pg_index i
-                JOIN pg_class c   ON c.oid = i.indrelid
-                JOIN pg_namespace n ON n.oid = c.relnamespace
-                JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey)
-                WHERE n.nspname = $1 AND c.relname = $2 AND i.indisprimary
-                ORDER BY array_position(i.indkey, a.attnum)
-                "#,
-                &[&schema, &table],
-            )
-            .ok()?;
-        match rows.as_slice() {
-            [single] => Some(single.get::<_, String>(0)),
-            _ => None,
+        Some(
+            CertifiedTarget::resolve(self.client, relation)
+                .ok()??
+                .identity()
+                .key_column()
+                .to_string(),
+        )
+    }
+
+    fn certified_target(
+        &mut self,
+        kind: WriteKind,
+        relation: &str,
+    ) -> Result<RowIdentity, ApplyError> {
+        // Resolve the exact relation first so a canonical quoted LOCK can be
+        // acquired. In the production engine this method is called after BEGIN;
+        // direct catalog-only callers remain supported for inspection tests.
+        let resolved = CertifiedTarget::resolve(self.client, relation)
+            .map_err(ApplyError::InvalidGrant)?
+            .ok_or_else(|| {
+                ApplyError::InvalidGrant(format!(
+                    "target relation `{relation}` has no primary key (no ctid fallback)"
+                ))
+            })?;
+        if self.in_txn {
+            self.client
+                .batch_execute(&format!(
+                    "LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE",
+                    resolved.identity().qualified_sql()
+                ))
+                .map_err(|error| ApplyError::Backend(error.to_string()))?;
         }
+        // Re-resolve and perform every catalog exclusion while the DDL-conflicting
+        // lock is held. Unknown or changed posture is refusal.
+        let target =
+            CertifiedTarget::certify_envelope(self.client, &self.forward_sql, kind, relation)
+                .map_err(ApplyError::InvalidGrant)?;
+        Ok(target.0)
     }
 
     fn apply_forward(
         &mut self,
         kind: WriteKind,
-        relation: &str,
+        target: &RowIdentity,
         _cascade: &[String],
     ) -> Result<ForwardResult, ApplyError> {
-        // The pre-image columns the typed-inverse must restore (S5 #75 column
-        // coverage). For an UPDATE: exactly the SET-clause target columns the write
-        // mutates (parsed from `forward_sql`), so the inverse restores precisely what
-        // changed regardless of which columns. For a DELETE: every column (full-row
-        // re-insert). The PK column `id` is always captured (the inverse keys on it).
-        let image_cols: Vec<String> = match kind {
+        // The tiny envelope captures a FULL ROW pre-image for both UPDATE and
+        // DELETE. The written-column list remains separate so the engine can prove
+        // UPDATE coverage and refuse PK mutation defense-in-depth.
+        let written_columns: Vec<String> = match kind {
             WriteKind::Update => update_set_columns(&self.forward_sql).map_err(|e| {
                 ApplyError::Backend(format!(
                     "cannot determine the UPDATE SET-clause columns to capture a \
                      reversible pre-image (fail-closed; S5 #75): {e}"
                 ))
             })?,
-            WriteKind::Delete => self.all_columns(relation)?,
+            WriteKind::Delete => Vec::new(),
         };
-        // The select list is `id` (the PK) + each written column, de-duplicated and
-        // quoted. `id` first so the PK read is positional + cheap.
-        let mut select_cols: Vec<String> = vec!["id".to_string()];
+        let image_cols = self.all_columns(target)?;
+        if kind == WriteKind::Update
+            && written_columns
+                .iter()
+                .any(|column| column == target.key_column())
+        {
+            return Err(ApplyError::InvalidGrant(format!(
+                "UPDATE assigns to primary-key column `{}` — refused before forward execution",
+                target.key_column()
+            )));
+        }
+        // The select list is the actual catalog PK + every restorable target
+        // column, de-duplicated and canonically quoted. The key is first.
+        let mut select_cols: Vec<String> = vec![target.key_column().to_string()];
         for c in &image_cols {
-            if c != "id" && !select_cols.contains(c) {
+            if c != target.key_column() && !select_cols.contains(c) {
                 select_cols.push(c.clone());
             }
         }
         let select_list = select_cols
             .iter()
-            .map(|c| format!("\"{c}\""))
+            .map(|c| quote_identifier(c))
             .collect::<Vec<_>>()
             .join(", ");
 
@@ -625,12 +977,15 @@ impl ApplyConn for PgApplyConn<'_> {
             .client
             .query(
                 &format!(
-                    "SELECT {select_list} FROM {relation} WHERE {} ORDER BY id FOR UPDATE",
-                    self.where_sql
+                    "SELECT {select_list} FROM {} WHERE {} ORDER BY {} FOR UPDATE",
+                    target.qualified_sql(),
+                    self.where_sql,
+                    target.key_sql()
                 ),
                 &[],
             )
             .map_err(|e| classify_apply(&e, self.statement_timeout_ms))?;
+        let relation = target.qualified_sql();
         let mut preimage: BTreeMap<i64, Vec<(String, ImageValue)>> = BTreeMap::new();
         for row in &preimage_rows {
             let id: i32 = row
@@ -642,7 +997,11 @@ impl ApplyConn for PgApplyConn<'_> {
             }
             preimage.insert(id as i64, image);
         }
-        let sql = format!("{} RETURNING id", self.forward_sql);
+        // Rebuild the parsed statement with RETURNING in the AST. Textual
+        // concatenation is unsafe here: a trailing `--` comment can swallow an
+        // appended clause while PostgreSQL still executes the mutation.
+        let sql = statement_with_returning(&self.forward_sql, &select_cols)
+            .map_err(ApplyError::InvalidGrant)?;
         let returned = self
             .client
             .query(&sql, &[])
@@ -673,6 +1032,17 @@ impl ApplyConn for PgApplyConn<'_> {
             written.push(CapturedRow {
                 pk: PkTuple::single(PkValue::Int(id as i64)),
                 before_image,
+                after_image: if kind == WriteKind::Update {
+                    select_cols
+                        .iter()
+                        .enumerate()
+                        .map(|(index, column)| {
+                            image_value_at(row, index).map(|value| (column.clone(), value))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                } else {
+                    Vec::new()
+                },
             });
         }
         // Declare the written-column set so the engine's step-8b column-coverage
@@ -680,8 +1050,10 @@ impl ApplyConn for PgApplyConn<'_> {
         // For an UPDATE this is the SET-clause targets; a DELETE re-inserts the whole
         // row (row-covered), so it declares none.
         let result = match kind {
-            WriteKind::Update => ForwardResult::new(written).with_written_columns(image_cols),
-            WriteKind::Delete => ForwardResult::new(written),
+            WriteKind::Update => {
+                ForwardResult::new(target.clone(), written).with_written_columns(written_columns)
+            }
+            WriteKind::Delete => ForwardResult::new(target.clone(), written),
         };
         Ok(result)
     }
@@ -767,6 +1139,45 @@ impl<'a> PgRevertConn<'a> {
             in_txn: false,
         }
     }
+
+    fn lock_and_verify_identity(&mut self, expected: &RowIdentity) -> Result<(), RevertError> {
+        if !expected.is_catalog_bound() {
+            return Err(RevertError::Backend(format!(
+                "recovery identity for {} is not catalog-bound",
+                expected.qualified_sql()
+            )));
+        }
+        let lookup = expected.qualified_sql();
+        let resolved = CertifiedTarget::resolve(self.client, &lookup)
+            .map_err(RevertError::Backend)?
+            .ok_or_else(|| {
+                RevertError::Backend(format!(
+                    "recovery target {} no longer has the certified primary key",
+                    expected.qualified_sql()
+                ))
+            })?;
+        self.client
+            .batch_execute(&format!(
+                "LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE",
+                resolved.identity().qualified_sql()
+            ))
+            .map_err(|error| RevertError::Backend(error.to_string()))?;
+        let locked = CertifiedTarget::resolve(self.client, &lookup)
+            .map_err(RevertError::Backend)?
+            .ok_or_else(|| {
+                RevertError::Backend(format!(
+                    "recovery target {} disappeared while locking",
+                    expected.qualified_sql()
+                ))
+            })?;
+        if locked.identity() != expected {
+            return Err(RevertError::Backend(format!(
+                "recovery catalog identity drift: expected {expected:?}, current {:?}",
+                locked.identity()
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl RevertConn for PgRevertConn<'_> {
@@ -778,31 +1189,58 @@ impl RevertConn for PgRevertConn<'_> {
         Ok(())
     }
 
-    fn restore_update(&mut self, relation: &str, rows: &[RevertRow]) -> Result<u64, RevertError> {
+    fn restore_update(
+        &mut self,
+        identity: &RowIdentity,
+        rows: &[RevertRow],
+    ) -> Result<u64, RevertError> {
+        self.lock_and_verify_identity(identity)?;
         let mut n = 0u64;
         for row in rows {
-            let id = pk_int(row)?;
-            // Restore EXACTLY the captured columns (the SET-clause columns the
-            // forward op wrote), excluding the PK `id` (it keys the row, never
-            // changes). Empty ⇒ a malformed inverse with no columns to restore.
-            let cols: Vec<&(String, ImageValue)> =
-                row.before_image.iter().filter(|(c, _)| c != "id").collect();
+            let key = pk_int(row)?;
+            // Restore every captured non-PK column, using the catalog-derived key
+            // only to locate the row. Empty means malformed recovery material.
+            let cols: Vec<&(String, ImageValue)> = row
+                .before_image
+                .iter()
+                .filter(|(c, _)| c != identity.key_column())
+                .collect();
             if cols.is_empty() {
                 return Err(RevertError::Backend(format!(
-                    "inverse row for `{relation}` id={id} has no non-PK pre-image columns \
-                     to restore (S5 #75: a reversible UPDATE must capture every written column)"
+                    "inverse row for `{}` {}={key} has no non-PK pre-image columns \
+                     to restore (S5 #75: a reversible UPDATE must capture every written column)",
+                    identity.qualified_sql(),
+                    identity.key_column()
+                )));
+            }
+            if row.after_image.is_empty() {
+                return Err(RevertError::Backend(format!(
+                    "inverse row for `{}` {}={key} has no post-image CAS guard",
+                    identity.qualified_sql(),
+                    identity.key_column()
                 )));
             }
             let mut bind = BindBuilder::new();
             let mut set_list = Vec::with_capacity(cols.len());
             for (col, val) in cols.iter().map(|p| (&p.0, &p.1)) {
                 let ph = bind.push(val.into());
-                set_list.push(format!("\"{col}\" = {ph}"));
+                set_list.push(format!("{} = {ph}", quote_identifier(col)));
             }
-            let id_ph = bind.push(SqlVal::Int(id).into());
+            let key_ph = bind.push(SqlVal::Int(key).into());
+            let mut cas = Vec::with_capacity(row.after_image.len());
+            for (column, value) in &row.after_image {
+                let placeholder = bind.push(value.into());
+                cas.push(format!(
+                    "{} IS NOT DISTINCT FROM {placeholder}",
+                    quote_identifier(column)
+                ));
+            }
             let sql = format!(
-                "UPDATE {relation} SET {} WHERE id = {id_ph}",
-                set_list.join(", ")
+                "UPDATE {} SET {} WHERE {} = {key_ph} AND {}",
+                identity.qualified_sql(),
+                set_list.join(", "),
+                identity.key_sql(),
+                cas.join(" AND ")
             );
             let updated = self
                 .client
@@ -813,14 +1251,20 @@ impl RevertConn for PgRevertConn<'_> {
         Ok(n)
     }
 
-    fn restore_insert(&mut self, relation: &str, rows: &[RevertRow]) -> Result<u64, RevertError> {
+    fn restore_insert(
+        &mut self,
+        identity: &RowIdentity,
+        rows: &[RevertRow],
+    ) -> Result<u64, RevertError> {
+        self.lock_and_verify_identity(identity)?;
         let mut n = 0u64;
         for row in rows {
             // Re-insert EXACTLY the captured columns (the full-row image a DELETE
             // captured). Must be non-empty (the PK `id` is always present).
             if row.before_image.is_empty() {
                 return Err(RevertError::Backend(format!(
-                    "inverse row for `{relation}` has no pre-image columns to re-insert"
+                    "inverse row for `{}` has no pre-image columns to re-insert",
+                    identity.qualified_sql()
                 )));
             }
             let mut bind = BindBuilder::new();
@@ -828,10 +1272,11 @@ impl RevertConn for PgRevertConn<'_> {
             let mut placeholders = Vec::with_capacity(row.before_image.len());
             for (col, val) in &row.before_image {
                 placeholders.push(bind.push(val.into()));
-                cols.push(format!("\"{col}\""));
+                cols.push(quote_identifier(col));
             }
             let sql = format!(
-                "INSERT INTO {relation}({}) VALUES ({})",
+                "INSERT INTO {}({}) VALUES ({})",
+                identity.qualified_sql(),
                 cols.join(", "),
                 placeholders.join(", ")
             );
@@ -1008,28 +1453,64 @@ fn run_forward_capturing_pks(
         return Ok(AffectedTable {
             relation: relation.to_string(),
             checksum: None,
+            exact_keys: Vec::new(),
             rows: 0,
         });
     }
-    let returning = pk_cols
-        .iter()
-        .map(|c| format!("\"{c}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!("{statement} RETURNING {returning}");
+    let sql = statement_with_returning(statement, pk_cols)?;
     let rows = txn.query(&sql, &[]).map_err(|e| e.to_string())?;
 
     let mut builder = PkSetBuilder::for_relation(relation);
+    let mut exact_keys = Vec::with_capacity(rows.len());
     for row in &rows {
         let tuple = pk_tuple_from_row(row, pk_cols.len()).map_err(|e| e.to_string())?;
-        builder.push(tuple).map_err(|e| e.to_string())?;
+        builder.push(tuple.clone()).map_err(|e| e.to_string())?;
+        exact_keys.push(tuple);
     }
     let checksum = builder.finalize().map_err(|e| e.to_string())?;
     Ok(AffectedTable {
         relation: relation.to_string(),
         checksum: Some(checksum),
+        exact_keys,
         rows: rows.len() as u64,
     })
+}
+
+/// Parse one UPDATE/DELETE and attach a quoted RETURNING list in the AST.
+/// Comments and statement terminators are never allowed to alter the generated
+/// clause's position.
+fn statement_with_returning(statement: &str, columns: &[String]) -> Result<String, String> {
+    use sqlparser::ast::{Expr, Ident, SelectItem, Statement};
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::parser::Parser;
+
+    if columns.is_empty() {
+        return Err("RETURNING requires at least one catalog column".into());
+    }
+    let mut parsed = Parser::parse_sql(&PostgreSqlDialect {}, statement)
+        .map_err(|error| format!("cannot parse write for RETURNING capture: {error}"))?;
+    if parsed.len() != 1 {
+        return Err("RETURNING capture requires exactly one statement".into());
+    }
+    let returning = columns
+        .iter()
+        .map(|column| {
+            SelectItem::UnnamedExpr(Expr::Identifier(Ident::with_quote('"', column.clone())))
+        })
+        .collect();
+    match &mut parsed[0] {
+        Statement::Update(update) if update.returning.is_none() => {
+            update.returning = Some(returning)
+        }
+        Statement::Delete(delete) if delete.returning.is_none() => {
+            delete.returning = Some(returning)
+        }
+        Statement::Update(_) | Statement::Delete(_) => {
+            return Err("caller-supplied RETURNING is outside the capture envelope".into());
+        }
+        _ => return Err("RETURNING capture accepts only UPDATE or DELETE".into()),
+    }
+    Ok(parsed.remove(0).to_string())
 }
 
 fn pk_tuple_from_row(row: &Row, n: usize) -> Result<PkTuple, pgb_core::ChecksumError> {
@@ -1132,11 +1613,12 @@ fn update_set_columns(forward_sql: &str) -> Result<Vec<String>, String> {
                 let col = name
                     .0
                     .last()
-                    .map(|p| p.to_string())
+                    .and_then(|part| part.as_ident())
+                    .map(|ident| ident.value.clone())
                     .ok_or_else(|| "empty SET column name".to_string())?;
-                // sqlparser renders an unquoted identifier bare and a quoted one with
-                // quotes; strip surrounding quotes so the name matches pg_attribute.
-                cols.push(col.trim_matches('"').to_string());
+                // `Ident::value` is the exact identifier spelling without SQL quote
+                // delimiters, including mixed case and embedded quotes.
+                cols.push(col);
             }
             AssignmentTarget::Tuple(_) => {
                 return Err(
@@ -1186,6 +1668,7 @@ fn capture_cascades(
             out.push(AffectedTable {
                 relation: child_rel,
                 checksum: None,
+                exact_keys: Vec::new(),
                 rows: 0,
             });
             continue;
@@ -1208,13 +1691,16 @@ fn capture_cascades(
         );
         let rows = txn.query(&sql, &[]).map_err(|e| e.to_string())?;
         let mut b = PkSetBuilder::for_relation(&child_rel);
+        let mut exact_keys = Vec::with_capacity(rows.len());
         for row in &rows {
             let tuple = pk_tuple_from_row(row, child_pk.len()).map_err(|e| e.to_string())?;
-            b.push(tuple).map_err(|e| e.to_string())?;
+            b.push(tuple.clone()).map_err(|e| e.to_string())?;
+            exact_keys.push(tuple);
         }
         out.push(AffectedTable {
             relation: child_rel,
             checksum: Some(b.finalize().map_err(|e| e.to_string())?),
+            exact_keys,
             rows: rows.len() as u64,
         });
     }
@@ -1426,6 +1912,11 @@ fn split_relation(relation: &str) -> (String, String) {
         Some((s, t)) => (s.to_string(), t.to_string()),
         None => ("public".to_string(), relation.to_string()),
     }
+}
+
+/// Quote an exact PostgreSQL catalog identifier, including embedded quotes.
+fn quote_identifier(identifier: &str) -> String {
+    format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
 /// Extract the top-level `WHERE` predicate of a `DELETE`/`UPDATE` from its parsed

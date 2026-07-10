@@ -77,9 +77,11 @@ jobs:
           if-no-files-found: ignore
 
   # ---------------------------------------------------------------------------
-  # Coverage with a per-crate FLOOR on the enforcement crates (SPEC §4, §10.6).
-  # Runs the DB-free tests (no PG_BRAKES_IT); env-gated IT is excluded. The
-  # floor script fails CI if any enforcement crate regresses. RATCHET UP.
+  # Coverage with a per-crate FLOOR on deterministic enforcement logic
+  # (SPEC §4, §10.6). This run is DB-free (no PG_BRAKES_IT). The floor script
+  # excludes only two exact live-Postgres adapter files, verifies that
+  # every expected path is present, and prints their line counts. Those adapters
+  # are exercised by the real-Postgres jobs in ci.yml. RATCHET FLOORS UP.
   # ---------------------------------------------------------------------------
   coverage:
     name: Coverage (enforcement-crate floor)
@@ -160,15 +162,21 @@ jobs:
         run: cargo test --workspace --locked ${{ matrix.features }}
 
   # ---------------------------------------------------------------------------
-  # Docs checks (cheap, no toolchain): offline markdown link check + typo check.
+  # Docs checks (cheap, no Rust toolchain): capability/claim drift, links, typos.
   # ---------------------------------------------------------------------------
   docs:
-    name: Docs (link check + typos)
+    name: Docs (capabilities + links + typos)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+
+      - name: Capability registry and active-claim drift
+        run: python3 scripts/check-capabilities.py
+
+      - name: Build Pages site and audit generated links
+        run: bash scripts/build-site.sh
 
       - name: Markdown link check (offline; README + docs/**)
         uses: lycheeverse/lychee-action@8646ba30535128ac92d33dfc9133794bfdd9b411 # v2.8.0

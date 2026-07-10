@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="Current capability and safety status for pg_brakes, a Rust gateway between AI agents and PostgreSQL.">
+  <title>pg_brakes — current status</title>
+  <style>
+    :root { color-scheme: dark; --bg:#09101b; --card:#111c2c; --line:#263850;
+      --text:#edf4ff; --muted:#a6b6ca; --green:#69d39b; --amber:#f5bd68;
+      --blue:#7fb0ff; --red:#ff8f91; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); font:16px/1.6 system-ui,-apple-system,sans-serif; }
+    main { width:min(1040px,calc(100% - 36px)); margin:auto; padding:64px 0 80px; }
+    h1 { font-size:clamp(2.5rem,7vw,5rem); line-height:1; margin:.2em 0; letter-spacing:-.04em; }
+    h2 { margin:2.2em 0 .7em; font-size:1.55rem; }
+    p { max-width:75ch; }
+    a { color:var(--blue); }
+    code { font:0.9em ui-monospace,SFMono-Regular,monospace; }
+    .eyebrow,.tag { font:700 .74rem ui-monospace,SFMono-Regular,monospace; letter-spacing:.08em; text-transform:uppercase; }
+    .eyebrow { color:var(--green); }
+    .lead { font-size:1.25rem; color:var(--muted); }
+    .notice { border:1px solid #725a2c; background:#211b11; padding:16px 18px; border-radius:12px; }
+    .grid { display:grid; grid-template-columns:repeat(3,1fr); gap:14px; }
+    .card { border:1px solid var(--line); background:var(--card); padding:20px; border-radius:14px; }
+    .card h3 { margin:.35em 0; }
+    .card p { margin:.45em 0 0; color:var(--muted); }
+    .implemented { color:var(--green); } .experimental { color:var(--amber); }
+    .development { color:var(--blue); } .limit { color:var(--red); }
+    ul { padding-left:1.25em; } li { margin:.5em 0; }
+    footer { margin-top:64px; padding-top:22px; border-top:1px solid var(--line); color:var(--muted); }
+    @media (max-width:760px) { .grid { grid-template-columns:1fr; } main { padding-top:38px; } }
+  </style>
+</head>
+<body>
+<main>
+  <div class="eyebrow">Current implementation status · v0.1</div>
+  <h1>pg_brakes</h1>
+  <p class="lead">A Rust safety gateway between AI agents and PostgreSQL. The
+    security seam sits below the agent: least-privilege roles, a proxy-only read
+    path, bounded disclosure, cancellation, explicit write certification, and
+    tamper-evident audit evidence.</p>
+
+  <p class="notice"><strong>Current verdict:</strong> a credible MVP and
+    research-grade safety kernel—not a production-safe control plane for
+    arbitrary PostgreSQL databases. Production Read is the only posture eligible
+    for production evaluation. Writes remain explicitly experimental.</p>
+
+  <h2>Runtime postures</h2>
+  <div class="grid">
+    <article class="card">
+      <div class="tag implemented">Implemented · conditional</div>
+      <h3>Production Read</h3>
+      <p>Five read tools through the proxy to a physical replica. Row, byte,
+        time, and in-process cumulative budgets; cancellation; warden monitoring;
+        verified TCP transport; and authoritative audit evidence. Every
+        deployment prerequisite must be proven; unknown means unsupported.</p>
+    </article>
+    <article class="card">
+      <div class="tag experimental">Experimental · non-production</div>
+      <h3>Experimental Write</h3>
+      <p>A tiny exact-literal-key <code>UPDATE</code>/<code>DELETE</code>
+        envelope with catalog-bound identity, instance-separated rehearsal,
+        exact-set approval, durable Recovery Material, and compare-and-swap
+        revert. Clone governance remains operator-attested.</p>
+    </article>
+    <article class="card">
+      <div class="tag development">Development only</div>
+      <h3>Development</h3>
+      <p>Throwaway PostgreSQL, primary transaction rehearsal, local file/HMAC
+        anchoring, demos, and benchmark fixtures. This posture cannot produce a
+        production verdict.</p>
+    </article>
+  </div>
+
+  <h2>Claims we make</h2>
+  <div class="grid">
+    <article class="card"><h3>Writes</h3><p>Fail-closed writes for explicitly
+      certified PostgreSQL shapes. This is an experimental envelope, not a claim
+      over PostgreSQL's entire behavioral surface.</p></article>
+    <article class="card"><h3>Reads</h3><p>Bounded disclosure, not unreadability.
+      Returned bytes cannot be recalled. The cumulative meter resets on proxy
+      restart and is independent per proxy process.</p></article>
+    <article class="card"><h3>Audit</h3><p>Tamper-evident, not tamper-proof.
+      Coverage is event-class-specific. MCP-local and some early refusals do not
+      enter the authoritative chain. Experimental primary mutations and final
+      audit rows are not atomically co-committed.</p></article>
+  </div>
+
+  <h2>Load-bearing limits</h2>
+  <ul>
+    <li>The read classifier is default-deny for its recognized SQL subset, but it
+      is not PostgreSQL-native semantic resolution. The known generic type-literal
+      AST mismatch is explicitly denied; a current green doctor catalog assessment
+      and schema-change controls remain mandatory.</li>
+    <li>The proxy-only origin must be a real process/egress identity. A shared
+      host, node, NAT, or security group is not sufficient.</li>
+    <li>The warden terminates tagged runaways and maintains an in-process breaker
+      model; its marker is not an authenticated external channel, and the proxy
+      does not consume the state to shed new traffic.</li>
+    <li>The shipped file/HMAC anchor is a Development Anchor. No independently
+      retained production WORM/transparency Adapter is shipped.</li>
+    <li>Experimental rehearsal proves a different running PostgreSQL instance,
+      not DBLab provenance, snapshot freshness, lifecycle governance, or
+      isolation from external side effects.</li>
+    <li>Experimental apply/revert commits can precede recovery finalization and
+      the definitive audit append; a later failure requires reconciliation.</li>
+  </ul>
+
+  <h2>Evidence and documentation</h2>
+  <p>The machine-readable capability registry is the source of truth. CI checks
+    active documentation against it and the integration matrix exercises the
+    covered safety suite on PostgreSQL 14–18.</p>
+  <ul>
+    <li><a href="capabilities.md">Current capability table</a> ·
+      <a href="capabilities.json">machine-readable registry</a></li>
+    <li><a href="CURRENT.md">Current README and evaluation guide</a></li>
+    <li><a href="historical/brief.html">Historical concept brief</a> · retained
+      for design history, not current product claims</li>
+  </ul>
+
+  <footer>Apache-2.0 · Rust-only implementation · PostgreSQL 14–18 test matrix</footer>
+</main>
+</body>
+</html>

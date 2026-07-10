@@ -9,17 +9,16 @@
 //! request's proposal.
 //!
 //! The request captures the full proposal binding — the §14.3 fields
-//! `{statement, params, role, session, proposal_id, dry_run_lsn, cap, nonce,
-//! expiry}` — so the grant the approver signs binds to the request's recorded
+//! `{statement, params, role, session, proposal_id, dry_run_lsn,
+//! target_pk_set_checksum, cap, nonce, expiry}` — so the grant the approver signs
+//! binds to the request's recorded
 //! proposal, not to whatever SQL the agent later presents at apply time. That is
-//! what makes the flow TOCTOU-safe end to end. (EPIC #91 PR-B: the absolute
-//! [`WriteCap`] `cap` the human approves replaced the dropped exact-PK-set
-//! `blast_radius_checksum`.)
+//! what makes the flow TOCTOU-safe end to end.
 //!
 //! Time is read only through `core::Clock` (no wall clock), so request creation,
 //! TTL expiry, and grant expiry are all deterministic in tests.
 
-use pgb_core::{Clock, WriteCap};
+use pgb_core::{Clock, PkTuple, RowIdentity, WriteCap};
 use pgb_policy::GrantBinding;
 use serde::{Deserialize, Serialize};
 
@@ -47,7 +46,7 @@ impl std::fmt::Display for RequestId {
 ///
 /// This is everything the approver authorizes and everything the apply-time
 /// re-verification re-derives. It holds the nine bound fields directly — the
-/// same nine that [`GrantBinding`] covers — plus the database role.
+/// same fields that [`GrantBinding`] covers — plus the database role.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Proposal {
     /// The proposal id (links a request back to a dry-run / blast-radius
@@ -63,8 +62,18 @@ pub struct Proposal {
     pub session_id: String,
     /// The clone LSN the dry-run ran against (SPEC §10.1).
     pub dry_run_lsn: String,
-    /// The **absolute apply-time cap** (EPIC #91 PR-B) the approver authorizes — the
-    /// magnitude anchor that replaced the dropped exact-PK-set `blast_radius_checksum`.
+    /// Exact target PK-set checksum produced by the rehearsal and disclosed with
+    /// the corresponding typed keys during approval.
+    pub target_pk_set_checksum: String,
+    /// Catalog-bound target identity/fingerprint shown to and signed by the
+    /// approver. Served writes require `Some`; `None` exists for old DB-free
+    /// fixtures only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_catalog_identity: Option<RowIdentity>,
+    /// Exact typed target keys displayed to the human approver. The signed
+    /// checksum above commits to this canonical set.
+    pub exact_pk_set: Vec<PkTuple>,
+    /// The **absolute apply-time cap** the approver authorizes.
     /// Pre-filled from the dry-run's measured footprint plus headroom
     /// ([`pgb_core::BlastRadius::suggested_cap`]); the approver may tighten or raise it
     /// per §14.2 before signing.
@@ -83,6 +92,8 @@ impl Proposal {
             session_id: self.session_id.clone(),
             proposal_id: self.proposal_id.clone(),
             dry_run_lsn: self.dry_run_lsn.clone(),
+            target_pk_set_checksum: self.target_pk_set_checksum.clone(),
+            target_catalog_identity: self.target_catalog_identity.clone(),
             cap: self.cap,
             nonce: nonce.into(),
             expiry_unix_millis,

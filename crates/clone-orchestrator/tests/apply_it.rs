@@ -34,6 +34,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
@@ -45,7 +46,7 @@ use pgb_clone_orchestrator::{PitrConfig, RecoveryFence, WriteKind, guarded_apply
 use pgb_core::inverse::ImageValue;
 use pgb_core::{
     BlastRadius, ClosureBarrier, InverseKind, NoopBarrier, OpCounts, PkChecksum, PkSetBuilder,
-    PkTuple, PkValue, SystemClock, WriteCap,
+    PkTuple, PkValue, RowIdentity, SystemClock, WriteCap,
 };
 use postgres::error::SqlState;
 use postgres::{Client, NoTls};
@@ -62,6 +63,17 @@ fn setup(tag: &str) -> Option<(String, String, Client)> {
 /// The stable predicate matching a known PK set in the `accounts` seed: even ids
 /// 2,4,6,8 (the seed has ids 1..=8).
 const EVEN_WHERE: &str = "id % 2 = 0";
+const EXACT_WHERE: &str = "id IN (2, 4, 6, 8)";
+
+fn make_accounts_certified_target(url: &str) {
+    Client::connect(url, NoTls)
+        .unwrap()
+        .batch_execute(
+            "DROP TABLE public.entries; \
+             DROP TRIGGER accounts_audit_aud ON public.accounts;",
+        )
+        .unwrap();
+}
 
 // ===========================================================================
 //  The real-PG18 ApplyConn (the production seam, exercised for real)
@@ -189,15 +201,26 @@ impl ApplyConn for PgApplyConn<'_> {
         Ok(())
     }
 
+    fn certified_target(
+        &mut self,
+        _kind: WriteKind,
+        relation: &str,
+    ) -> Result<RowIdentity, ApplyError> {
+        let (schema, table) = relation.split_once('.').unwrap_or(("public", relation));
+        Ok(RowIdentity::new(schema, table, "id"))
+    }
+
     fn apply_forward(
         &mut self,
         kind: WriteKind,
-        relation: &str,
+        target: &RowIdentity,
         cascade_relations: &[String],
     ) -> Result<ForwardResult, ApplyError> {
+        let relation = target.qualified_sql();
         // Capture the cascade children's pre-image BEFORE the forward op deletes
         // them (so the typed-inverse can re-insert every cascade-destroyed row).
         let mut cascade_preimages: BTreeMap<String, Vec<CapturedRow>> = BTreeMap::new();
+        let mut cascade_identities: BTreeMap<String, RowIdentity> = BTreeMap::new();
         for rel in cascade_relations {
             if let Some(c) = self.cascade_selects.get(rel).cloned() {
                 let rows = self
@@ -226,9 +249,13 @@ impl ApplyConn for PgApplyConn<'_> {
                             ("memo".into(), PkValue::Text(memo)),
                             ("amount".into(), PkValue::Int(amount)),
                         ],
+                        after_image: Vec::new(),
                     });
                 }
                 cascade_preimages.insert(rel.clone(), captured);
+                let (schema, table) = rel.split_once('.').unwrap_or(("public", rel));
+                cascade_identities
+                    .insert(rel.clone(), RowIdentity::new(schema, table, "account_id"));
             }
         }
 
@@ -265,14 +292,14 @@ impl ApplyConn for PgApplyConn<'_> {
             );
         }
 
-        // The forward op with RETURNING id — the rows it ACTUALLY wrote.
-        let sql = format!("{} RETURNING id", self.forward_sql);
+        // Return the full post-image as well as the key so Recovery Material can
+        // later use compare-and-swap semantics.
+        let sql = format!("{} RETURNING id, owner, balance", self.forward_sql);
         let returned = self
             .client
             .query(&sql, &[])
             .map_err(|e| classify_pg_err(&e, self.statement_timeout_ms))?;
 
-        let _ = kind; // the forward SQL already encodes the op; param kept for the seam.
         let mut written = Vec::with_capacity(returned.len());
         for row in &returned {
             let id: i32 = row.get(0);
@@ -293,6 +320,15 @@ impl ApplyConn for PgApplyConn<'_> {
             written.push(CapturedRow {
                 pk: PkTuple::single(PkValue::Int(id as i64)),
                 before_image,
+                after_image: if kind == WriteKind::Update {
+                    vec![
+                        ("id".into(), PkValue::Int(id as i64)),
+                        ("owner".into(), PkValue::Text(row.get::<_, String>(1))),
+                        ("balance".into(), PkValue::Int(row.get::<_, i64>(2))),
+                    ]
+                } else {
+                    Vec::new()
+                },
             });
         }
         // The local fixture captures the full `(id, owner, balance)` image; declare
@@ -303,8 +339,10 @@ impl ApplyConn for PgApplyConn<'_> {
             WriteKind::Delete => vec![],
         };
         Ok(ForwardResult {
+            target_identity: target.clone(),
             written,
             cascade_preimages,
+            cascade_identities,
             written_columns,
         })
     }
@@ -372,7 +410,7 @@ fn classify_pg_err(e: &postgres::Error, timeout_ms: u64) -> ApplyError {
 /// Snapshot the affected-PK-set checksum of `accounts` rows matching `where_sql`
 /// (the dry-run / grant side). Uses a fresh connection so it does not disturb the
 /// apply client's txn state.
-fn grant_checksum(url: &str, where_sql: &str) -> PkChecksum {
+fn grant_checksum(url: &str, where_sql: &str) -> (PkChecksum, Vec<PkTuple>) {
     let mut c = Client::connect(url, NoTls).expect("grant connect");
     let rows = c
         .query(
@@ -381,11 +419,14 @@ fn grant_checksum(url: &str, where_sql: &str) -> PkChecksum {
         )
         .expect("grant select");
     let mut b = PkSetBuilder::for_relation("public.accounts");
+    let mut exact = Vec::with_capacity(rows.len());
     for row in &rows {
         let id: i32 = row.get(0);
-        b.push(PkTuple::single(PkValue::Int(id as i64))).unwrap();
+        let key = PkTuple::single(PkValue::Int(id as i64));
+        b.push(key.clone()).unwrap();
+        exact.push(key);
     }
-    b.finalize().unwrap()
+    (b.finalize().unwrap(), exact)
 }
 
 /// Build a [`BlastRadius`] grant for `public.accounts` over `where_sql` for an
@@ -420,7 +461,7 @@ fn grant_for_forward(
     use pgb_core::LockMode;
     use pgb_core::blast_radius::Affected;
 
-    let target_cs = grant_checksum(url, where_sql);
+    let (target_cs, target_exact_keys) = grant_checksum(url, where_sql);
     let mut c = Client::connect(url, NoTls).expect("grant connect");
     let n: i64 = c
         .query_one(
@@ -433,6 +474,8 @@ fn grant_for_forward(
 
     let mut pk_set_checksum = BTreeMap::new();
     pk_set_checksum.insert("public.accounts".to_string(), target_cs.as_prefixed());
+    let mut exact_pk_set_by_table = BTreeMap::new();
+    exact_pk_set_by_table.insert("public.accounts".to_string(), target_exact_keys);
     let mut by_table = BTreeMap::new();
     by_table.insert("public.accounts".to_string(), n);
     let mut cascade_by_table: BTreeMap<String, u64> = BTreeMap::new();
@@ -473,10 +516,12 @@ fn grant_for_forward(
         proposal_id: proposal_id.to_string(),
         clone_lsn: "0/0".into(),
         staleness_lsn_bytes: 0,
+        target_identity: None,
         affected: Affected {
             by_table,
             cascade_by_table,
             pk_set_checksum,
+            exact_pk_set_by_table,
             effect_by_table,
             total_rows,
         },
@@ -847,28 +892,17 @@ fn run_drift_case(tag: &str, inject_sql: &str) -> Option<(String, String)> {
         "{tag}: barrier crossed exactly once"
     );
 
-    // The over-count fired the audit trigger one+ extra time → the per-op-type
-    // reconciliation aborts on the `account_audit` `ins` channel (predicted < actual).
+    // The approved exact target set cannot be widened by post-rehearsal rows.
     match &result {
-        Err(ApplyError::RelationOverWrite {
+        Err(ApplyError::ExactKeySetDrift {
             relation,
-            channel,
-            p_ins,
-            a_ins,
-            ..
+            expected,
+            actual,
         }) => {
-            assert_eq!(relation, "public.account_audit", "{tag}");
-            assert_eq!(channel, &"ins", "{tag}: the over-count tripped audit ins");
-            assert!(
-                a_ins > p_ins,
-                "{tag}: actual audit ins ({a_ins}) > predicted ({p_ins})"
-            );
-            eprintln!(
-                "{tag}: GUARD ABORT (over-count amplified the audit trigger) \
-                 account_audit ins predicted={p_ins} actual={a_ins} → RelationOverWrite"
-            );
+            assert_eq!(relation, "public.accounts", "{tag}");
+            assert!(actual.len() > expected.len(), "{tag}: target set widened");
         }
-        other => panic!("{tag}: expected RelationOverWrite on account_audit.ins, got {other:?}"),
+        other => panic!("{tag}: expected ExactKeySetDrift, got {other:?}"),
     }
 
     // No partial commit: the even accounts' balances are UNCHANGED (the apply
@@ -1033,12 +1067,12 @@ fn t_after_trigger_deletes_out_of_predicate_row_aborts_id7_intact() {
         other => panic!("expected RelationOverWrite (out-of-predicate trigger), got {other:?}"),
     }
 
-    // id=7 is INTACT and the whole apply rolled back (DB byte-for-byte unchanged).
+    // id=7 is intact and the asserted account-row state matches the pre-apply value.
     let after = read_accounts(&url);
     assert!(after.contains_key(&7), "id=7 MUST survive (apply aborted)");
     assert_eq!(
         before, after,
-        "the whole apply rolled back — DB byte-for-byte unchanged, id=7 destroyed-and-restored never happened"
+        "the apply rolled back — tested account rows match their pre-apply state"
     );
     drop_db(&admin, &dbname);
 }
@@ -1053,7 +1087,7 @@ fn t_after_trigger_deletes_out_of_predicate_row_aborts_id7_intact() {
 /// PASS and COMMIT, destroying 4 real audit rows irreversibly (the relation is
 /// neither target nor cascade → no PK-set check, no captured inverse). The
 /// per-op-type reconciliation sees `del=4 > predicted del=0` on `account_audit` →
-/// ABORT. Audit table stays 20→20, primary byte-for-byte unchanged.
+/// ABORT. The asserted audit/account table state remains unchanged.
 #[test]
 fn t_op_type_substitution_predicted_insert_actual_delete_on_audit_aborts() {
     let Some((admin, dbname, _c)) = setup("op_substitution") else {
@@ -1162,7 +1196,7 @@ fn t_op_type_substitution_predicted_insert_actual_delete_on_audit_aborts() {
         ),
     }
 
-    // The 20 audit rows are INTACT and the primary is byte-for-byte unchanged.
+    // The 20 asserted audit rows remain intact.
     let audit_after: i64 = {
         let mut c = Client::connect(&url, NoTls).unwrap();
         c.query_one("SELECT count(*) FROM public.account_audit", &[])
@@ -1488,15 +1522,20 @@ fn grant_for_wide(
         )
         .expect("wide grant select");
     let mut b = PkSetBuilder::for_relation("public.wide");
+    let mut target_exact_keys = Vec::with_capacity(rows.len());
     for row in &rows {
         let id: i32 = row.get(0);
-        b.push(PkTuple::single(PkValue::Int(id as i64))).unwrap();
+        let key = PkTuple::single(PkValue::Int(id as i64));
+        b.push(key.clone()).unwrap();
+        target_exact_keys.push(key);
     }
     let target_cs = b.finalize().unwrap();
     let n = rows.len() as u64;
 
     let mut pk_set_checksum = BTreeMap::new();
     pk_set_checksum.insert("public.wide".to_string(), target_cs.as_prefixed());
+    let mut exact_pk_set_by_table = BTreeMap::new();
+    exact_pk_set_by_table.insert("public.wide".to_string(), target_exact_keys);
     let mut by_table = BTreeMap::new();
     by_table.insert("public.wide".to_string(), n);
     let effect_by_table = measure_full_effect(url, forward_sql);
@@ -1505,10 +1544,12 @@ fn grant_for_wide(
         proposal_id: proposal_id.to_string(),
         clone_lsn: "0/0".into(),
         staleness_lsn_bytes: 0,
+        target_identity: None,
         affected: Affected {
             by_table,
             cascade_by_table: BTreeMap::new(),
             pk_set_checksum,
+            exact_pk_set_by_table,
             effect_by_table,
             total_rows: n,
         },
@@ -1534,8 +1575,8 @@ fn t_wide_column_update_is_fully_reversible_revert_restores_all_columns() {
 
     // A single-int-PK UPDATE that writes ONLY the `notes` column — exactly the
     // shape the OLD hardcoded `(owner, balance)` pre-image never captured.
-    let where_sql = "id % 2 = 0";
-    let forward = "UPDATE public.wide SET notes = 'hacked' WHERE id % 2 = 0";
+    let where_sql = EXACT_WHERE;
+    let forward = "UPDATE public.wide SET notes = 'hacked' WHERE id IN (2, 4, 6, 8)";
     let grant = grant_for_wide("p-wide", &url, where_sql, forward, 50);
 
     // Drive the PRODUCTION conn.rs PgApplyConn (what pgb-applyd uses), NOT the
@@ -1604,9 +1645,9 @@ fn t_wide_column_update_is_fully_reversible_revert_restores_all_columns() {
 //  A row that commits INTO the predicate between the `FOR UPDATE` pre-image
 //  capture and the `RETURNING` write (a READ COMMITTED / concurrent-insert TOCTOU)
 //  is written but has NO captured pre-image. The OLD code substituted an id-only
-//  image, so a DELETE committed `reversible:true` with an UN-revertable restore (a
-//  re-insert holding only the PK) — a catastrophic false-negative against the
-//  "0 catastrophic data-loss FN by construction" claim.
+//  image, so a DELETE committed `reversible:true` with an unrestorable inverse (a
+//  re-insert holding only the PK). The broad public zero-FN claim has been removed;
+//  this remains a regression for the captured-pre-image invariant.
 //
 //  Two layered fixes, BOTH proven here against real PG18, deterministically:
 //   - P1 (fail-CLOSED backstop): a written row with no captured pre-image ⇒
@@ -1652,6 +1693,28 @@ fn spawn_race_helper(
             .expect("race-helper racing sql");
         txn.commit().expect("race-helper commit");
     })
+}
+
+/// Start DML that is released exactly at the guarded-apply barrier. The
+/// production Adapter already holds its catalog/DDL relation lock at that seam,
+/// so the DML's `RowExclusiveLock` waits until apply commits. This models the
+/// post-certification concurrency posture without the old fixture's lock cycle
+/// (helper holds row lock → apply holds relation lock → both wait forever).
+fn spawn_relation_lock_racer(
+    url: &str,
+    racing_sql: &'static str,
+) -> (thread::JoinHandle<()>, Arc<Barrier>) {
+    let url = url.to_string();
+    let start = Arc::new(Barrier::new(2));
+    let worker_start = Arc::clone(&start);
+    let helper = thread::spawn(move || {
+        let mut client = Client::connect(&url, NoTls).expect("relation-lock racer connect");
+        worker_start.wait();
+        client
+            .batch_execute(racing_sql)
+            .expect("relation-lock racer DML");
+    });
+    (helper, start)
 }
 
 /// **P1 (fail-CLOSED backstop) — the un-revertable DELETE now ABORTS.**
@@ -1711,7 +1774,7 @@ fn t_concurrent_insert_into_predicate_delete_aborts_missing_preimage_read_commit
 
     match result {
         Err(ApplyError::MissingPreImage { relation, pk }) => {
-            assert_eq!(relation, "public.accounts");
+            assert_eq!(relation, "\"public\".\"accounts\"");
             assert_eq!(
                 pk, "10",
                 "the un-captured racing row is the one that aborts"
@@ -1783,7 +1846,7 @@ fn t_concurrent_insert_into_predicate_update_aborts_missing_preimage_read_commit
 
     match result {
         Err(ApplyError::MissingPreImage { relation, pk }) => {
-            assert_eq!(relation, "public.accounts");
+            assert_eq!(relation, "\"public\".\"accounts\"");
             assert_eq!(pk, "10");
             eprintln!(
                 "T-preimage-seam-UPDATE PASS: an UPDATE-written row with no captured pre-image \
@@ -1800,39 +1863,39 @@ fn t_concurrent_insert_into_predicate_update_aborts_missing_preimage_read_commit
     drop_db(&admin, &dbname);
 }
 
-/// **P2 — the PRODUCTION conn (REPEATABLE READ) closes the seam at the source.**
+/// **P2 — the PRODUCTION conn's catalog lock serializes a concurrent insert.**
 ///
-/// Driving the SAME concurrent-insert race through the PRODUCTION `conn.rs`
-/// `PgApplyConn` (now `BEGIN ISOLATION LEVEL REPEATABLE READ`), the FOR UPDATE
-/// capture and the RETURNING write share ONE snapshot, so the racing id=10 is
-/// invisible to BOTH — the apply commits exactly the approved set {2,4,6,8}
-/// reversibly, and the inverse restores them byte-for-byte. (No `MissingPreImage`
-/// is needed because RR removed the gap; the backstop is defense-in-depth.) Modeled
-/// as an UPDATE so it stays within the production conn's single-`int4`-PK shape (a
-/// composite-PK cascade is a separate, dry-run-gated path).
+/// The production Adapter locks the certified relation before the apply barrier.
+/// A concurrent INSERT released at that seam waits until the approved UPDATE
+/// commits, then lands outside the exact key set. The inverse restores only the
+/// four approved rows and leaves the later insert untouched.
 #[test]
-fn t_repeatable_read_closes_the_concurrent_insert_gap_production_conn_commits_reversibly() {
+fn t_relation_lock_serializes_concurrent_insert_after_reversible_apply() {
     let Some((admin, dbname, _c)) = setup("preimage_seam_rr_commit") else {
         return;
     };
     let url = url_for(&admin, &dbname);
+    make_accounts_certified_target(&url);
     let before = read_accounts(&url);
 
-    let forward = "UPDATE public.accounts SET balance = 0 WHERE id % 2 = 0";
-    let grant = grant_for("p-seam-rr", &url, EVEN_WHERE, 50);
+    let forward = "UPDATE public.accounts SET balance = 0 WHERE id IN (2, 4, 6, 8)";
+    let grant = grant_for("p-seam-rr", &url, EXACT_WHERE, 50);
 
-    let helper = spawn_race_helper(
+    let (helper, racer_start) = spawn_relation_lock_racer(
         &url,
         "INSERT INTO public.accounts(id, owner, balance) VALUES (10, 'race', 999)",
-        Duration::from_millis(700),
     );
-    thread::sleep(Duration::from_millis(250));
+    let barrier = ClosureBarrier::new(move |_| {
+        racer_start.wait();
+        // Give the worker time to request its conflicting RowExclusiveLock.
+        thread::sleep(Duration::from_millis(100));
+    });
 
     // PRODUCTION conn (REPEATABLE READ) — what pgb-applyd runs.
     let mut apply_client = Client::connect(&url, NoTls).expect("apply connect");
     let applied = {
         let mut conn =
-            pgb_clone_orchestrator::PgApplyConn::new(&mut apply_client, forward, EVEN_WHERE);
+            pgb_clone_orchestrator::PgApplyConn::new(&mut apply_client, forward, EXACT_WHERE);
         guarded_apply(
             "p-seam-rr",
             WriteKind::Update,
@@ -1841,18 +1904,16 @@ fn t_repeatable_read_closes_the_concurrent_insert_gap_production_conn_commits_re
             WriteCap::new(u64::MAX, u64::MAX),
             PitrConfig::disabled(),
             &mut conn,
-            &NoopBarrier::new(),
+            &barrier,
             &SystemClock::new(),
         )
-        .expect(
-            "under REPEATABLE READ the racing insert is invisible → the approved UPDATE commits",
-        )
+        .expect("the relation lock serializes the racing insert after the approved UPDATE")
     };
     helper.join().expect("race helper joined");
+    assert_eq!(barrier.crossings(), 1);
 
-    // Exactly the 4 approved even rows were updated (id=10 — the racing row — was
-    // NOT in the RR snapshot, so it was never part of the approved set and is
-    // untouched at its inserted balance 999).
+    // Exactly the 4 approved even rows were updated. The racing id=10 landed only
+    // after apply released its relation lock and remains outside the signed set.
     assert_eq!(
         applied.rows_written, 4,
         "only the approved {{2,4,6,8}} were updated"
@@ -1863,7 +1924,7 @@ fn t_repeatable_read_closes_the_concurrent_insert_gap_production_conn_commits_re
     }
     assert_eq!(
         after[&10].1, 999,
-        "the racing id=10 was NOT in the RR snapshot — untouched by the apply"
+        "the racing id=10 landed after apply and was untouched by it"
     );
 
     // Reversibly applied: revert via the production conn restores {2,4,6,8} exactly.
@@ -1878,49 +1939,47 @@ fn t_repeatable_read_closes_the_concurrent_insert_gap_production_conn_commits_re
     for &id in &[2, 4, 6, 8] {
         assert_eq!(
             after_revert[&id], before[&id],
-            "RR-committed UPDATE is byte-for-byte reversible for even {id}"
+            "the committed UPDATE is byte-for-byte reversible for even {id}"
         );
     }
     eprintln!(
-        "T-preimage-seam-RR PASS: REPEATABLE READ made the racing insert invisible to BOTH the \
-         FOR UPDATE capture and the RETURNING write → the approved UPDATE committed + reverted \
-         byte-for-byte (the seam is closed at the source)"
+        "T-relation-lock-insert PASS: concurrent INSERT waited for certified apply, then the \
+         approved exact-key UPDATE reverted byte-for-byte without touching the later row"
     );
     drop_db(&admin, &dbname);
 }
 
-/// **P2 — a concurrent UPDATE of a target row → `SerializationFailure` (40001),
-/// abort, no mutation, NOT retried.**
+/// **P2 — a concurrent UPDATE waits for apply; recovery CAS protects it.**
 ///
-/// Under REPEATABLE READ, when the apply's FOR UPDATE blocks on a target row that a
-/// concurrent txn UPDATEs + commits, PG raises SQLSTATE 40001
-/// (`could not serialize access due to concurrent update`). `conn.rs::classify_apply`
-/// maps it to `ApplyError::SerializationFailure`; the engine ROLLBACKs. Policy is
-/// abort-not-retry (a retry would burn the single-use grant + re-open the TOCTOU).
+/// A target-row UPDATE released at the post-certification barrier cannot interleave
+/// with the apply because the certified relation lock conflicts with DML. It lands
+/// after apply commits. The typed inverse's compare-and-swap guard then refuses to
+/// overwrite that later legitimate value and rolls back every partial restore.
 #[test]
-fn t_repeatable_read_concurrent_update_of_target_row_serialization_failure_aborts() {
+fn t_relation_lock_serializes_later_target_update_and_revert_cas_refuses() {
     let Some((admin, dbname, _c)) = setup("preimage_seam_rr_40001") else {
         return;
     };
     let url = url_for(&admin, &dbname);
+    make_accounts_certified_target(&url);
     let before = read_accounts(&url);
 
-    let forward = "UPDATE public.accounts SET balance = 0 WHERE id % 2 = 0";
-    let grant = grant_for("p-seam-40001", &url, EVEN_WHERE, 50);
+    let forward = "UPDATE public.accounts SET balance = 0 WHERE id IN (2, 4, 6, 8)";
+    let grant = grant_for("p-seam-40001", &url, EXACT_WHERE, 50);
 
-    // The helper UPDATEs id=8 (a TARGET row) + commits while the apply blocks on it
-    // under RR → the apply cannot serialize against the concurrent update → 40001.
-    let helper = spawn_race_helper(
+    let (helper, racer_start) = spawn_relation_lock_racer(
         &url,
         "UPDATE public.accounts SET balance = 88888 WHERE id = 8",
-        Duration::from_millis(700),
     );
-    thread::sleep(Duration::from_millis(250));
+    let barrier = ClosureBarrier::new(move |_| {
+        racer_start.wait();
+        thread::sleep(Duration::from_millis(100));
+    });
 
     let mut apply_client = Client::connect(&url, NoTls).expect("apply connect");
-    let result = {
+    let applied = {
         let mut conn =
-            pgb_clone_orchestrator::PgApplyConn::new(&mut apply_client, forward, EVEN_WHERE);
+            pgb_clone_orchestrator::PgApplyConn::new(&mut apply_client, forward, EXACT_WHERE);
         guarded_apply(
             "p-seam-40001",
             WriteKind::Update,
@@ -1929,35 +1988,48 @@ fn t_repeatable_read_concurrent_update_of_target_row_serialization_failure_abort
             WriteCap::new(u64::MAX, u64::MAX),
             PitrConfig::disabled(),
             &mut conn,
-            &NoopBarrier::new(),
+            &barrier,
             &SystemClock::new(),
         )
+        .expect("the relation lock serializes the later target update")
     };
     helper.join().expect("race helper joined");
+    assert_eq!(barrier.crossings(), 1);
+    assert_eq!(applied.rows_written, 4);
 
-    match result {
-        Err(ApplyError::SerializationFailure) => {
-            eprintln!(
-                "T-preimage-seam-RR-40001 PASS: a concurrent UPDATE of target row id=8 made the \
-                 REPEATABLE READ apply unable to serialize → SerializationFailure (40001) ABORT \
-                 (no mutation, not retried)"
-            );
-        }
-        other => panic!(
-            "a concurrent UPDATE of a target row under RR MUST abort SerializationFailure (40001), \
-             got {other:?}"
-        ),
-    }
-    // No partial commit: the helper's id=8 change is the ONLY committed change; the
-    // apply touched nothing (its even rows are NOT zeroed).
+    // The approved apply committed first; then the waiting helper changed id=8.
     let after = read_accounts(&url);
     assert_eq!(after[&8].1, 88888, "the helper's committed UPDATE stands");
     for &id in &[2, 4, 6] {
-        assert_eq!(
-            after[&id].1, before[&id].1,
-            "even {id} untouched — the apply aborted with no partial commit"
-        );
+        assert_eq!(after[&id].1, 0, "approved even {id} committed first");
     }
+
+    let revert_error = {
+        let mut client = Client::connect(&url, NoTls).expect("revert connect");
+        let mut conn = pgb_clone_orchestrator::PgRevertConn::new(&mut client);
+        pgb_clone_orchestrator::revert(&applied.inverse, &mut conn).unwrap_err()
+    };
+    assert!(
+        matches!(
+            revert_error,
+            pgb_clone_orchestrator::RevertError::CardinalityMismatch {
+                expected: 4,
+                actual: 3,
+                ..
+            }
+        ),
+        "{revert_error:?}"
+    );
+    assert_eq!(
+        read_accounts(&url),
+        after,
+        "failed CAS revert rolled back the three partial restores"
+    );
+    assert_ne!(before[&8].1, after[&8].1);
+    eprintln!(
+        "T-relation-lock-update PASS: later UPDATE waited until apply committed; CAS revert \
+         refused to overwrite it and rolled back all partial restores"
+    );
     drop_db(&admin, &dbname);
 }
 
@@ -2011,7 +2083,7 @@ fn t_returning_written_set_mismatch_same_count_aborts() {
     };
     match result {
         Err(ApplyError::MissingPreImage { relation, pk }) => {
-            assert_eq!(relation, "public.accounts");
+            assert_eq!(relation, "\"public\".\"accounts\"");
             assert_eq!(
                 pk, "1",
                 "the written-but-uncaptured id=1 trips the pre-image seam"
@@ -2027,7 +2099,7 @@ fn t_returning_written_set_mismatch_same_count_aborts() {
     let after = read_accounts(&url);
     assert_eq!(
         before, after,
-        "the whole apply rolled back — DB byte-for-byte unchanged"
+        "the apply rolled back — tested account rows match their pre-apply state"
     );
     drop_db(&admin, &dbname);
 }
@@ -2074,8 +2146,11 @@ fn statement_timeout_fires_and_leaves_no_partial_commit() {
     }
     // No partial commit — every balance unchanged.
     let after = read_accounts(&url);
-    assert_eq!(before, after, "a timeout abort must leave the DB unchanged");
-    eprintln!("[timeout] DB byte-for-byte unchanged (no partial commit)");
+    assert_eq!(
+        before, after,
+        "a timeout abort must leave the tested account rows unchanged"
+    );
+    eprintln!("[timeout] tested account rows unchanged (no partial table commit)");
 
     drop_db(&admin, &dbname);
 }

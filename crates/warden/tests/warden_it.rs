@@ -23,7 +23,12 @@
 //!  * **spares** a non-agent backend running the same long `pg_sleep` (no
 //!    false-positive kill) — it is still present afterwards;
 //!  * **alarms** on a replication slot created against the cluster;
-//!  * **trips** the authenticated breaker on the slot/WAL condition; and
+//!  * measures a genuinely nonzero receive-to-replay WAL backlog on a paused
+//!    physical standby (the value is not a hardcoded zero);
+//!  * fails explicitly after an observation connection loss or when the live
+//!    observer lacks `pg_read_all_stats` / `pg_signal_backend`;
+//!  * treats PostgreSQL's `false` termination result as unconfirmed;
+//!  * **trips** the local breaker model on the slot/WAL condition; and
 //!  * lands **each** of those actions as a record on the `_meta` audit chain
 //!    (`WARDEN_TERMINATE` / `SLOT_ALARM` / `BREAKER_TRIP`), which then
 //!    **`verify_chain`s** read back from the table — the audited-watchdog
@@ -49,8 +54,8 @@ use pgb_audit::verify_chain;
 use pgb_audit::Sink;
 use pgb_core::MockClock;
 use pgb_warden::{
-    PgActivitySource, PgKiller, REASON_BREAKER_TRIP, REASON_SLOT_ALARM, REASON_WARDEN_TERMINATE,
-    WardenLoop, WardenThresholds, tick_and_audit,
+    ActivitySource, Killer, PgActivitySource, PgKiller, REASON_BREAKER_TRIP, REASON_SLOT_ALARM,
+    REASON_WARDEN_TERMINATE, WardenLoop, WardenThresholds, tick_and_audit,
 };
 
 const AGENT_APP_NAME: &str = "pgb_proxy"; // the warden tag (PROXY_APP_NAME)
@@ -174,6 +179,153 @@ impl Drop for ThrowawayCluster {
     }
 }
 
+struct StandbyCluster {
+    datadir: std::path::PathBuf,
+    port: u16,
+}
+
+impl StandbyCluster {
+    fn up(primary_dsn: &str) -> (Self, String) {
+        let port: u16 = 54363;
+        let datadir =
+            std::env::temp_dir().join(format!("pgb-warden-standby-it-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&datadir);
+        let bin = pgbin();
+
+        let status = Command::new(format!("{bin}/pg_basebackup"))
+            .args([
+                "-D",
+                datadir.to_str().unwrap(),
+                "-R",
+                "-X",
+                "stream",
+                "--no-sync",
+                "-d",
+                primary_dsn,
+            ])
+            .status()
+            .expect("run pg_basebackup for replay-lag fixture");
+        assert!(status.success(), "pg_basebackup failed");
+
+        let status = Command::new(format!("{bin}/pg_ctl"))
+            .args([
+                "-D",
+                datadir.to_str().unwrap(),
+                "-o",
+                &format!(
+                    "-p {port} -c listen_addresses=127.0.0.1 \
+                     -c unix_socket_directories='' -c hot_standby=on"
+                ),
+                "-w",
+                "-l",
+                datadir.join("server.log").to_str().unwrap(),
+                "start",
+            ])
+            .status()
+            .expect("start replay-lag standby");
+        assert!(status.success(), "standby pg_ctl start failed");
+
+        (
+            StandbyCluster { datadir, port },
+            format!("host=127.0.0.1 port={port} user=postgres dbname=postgres"),
+        )
+    }
+}
+
+impl Drop for StandbyCluster {
+    fn drop(&mut self) {
+        let bin = pgbin();
+        let _ = Command::new(format!("{bin}/pg_ctl"))
+            .args([
+                "-D",
+                self.datadir.to_str().unwrap(),
+                "-m",
+                "immediate",
+                "-w",
+                "stop",
+            ])
+            .status();
+        let _ = std::fs::remove_dir_all(&self.datadir);
+        eprintln!(
+            "[warden-it] torn down replay-lag standby on port {}",
+            self.port
+        );
+    }
+}
+
+fn prove_nonzero_replay_lag(primary: &mut Client, primary_dsn: &str) {
+    let (standby, standby_dsn) = StandbyCluster::up(primary_dsn);
+    let mut standby_admin = Client::connect(&standby_dsn, NoTls).expect("standby admin connect");
+    let in_recovery: bool = standby_admin
+        .query_one("SELECT pg_is_in_recovery()", &[])
+        .unwrap()
+        .get(0);
+    assert!(in_recovery, "physical replay-lag fixture must be a standby");
+    standby_admin
+        .batch_execute("SELECT pg_wal_replay_pause()")
+        .expect("pause standby replay");
+
+    primary
+        .batch_execute(
+            "CREATE TABLE pgb_warden_lag_fixture(payload text);
+             INSERT INTO pgb_warden_lag_fixture
+             SELECT repeat('x', 2048) FROM generate_series(1, 2048);
+             SELECT pg_switch_wal()",
+        )
+        .expect("generate WAL after replay pause");
+
+    let started = Instant::now();
+    let expected_lag = loop {
+        let lag: Option<i64> = standby_admin
+            .query_one(
+                "SELECT greatest(
+                          coalesce(
+                            pg_wal_lsn_diff(
+                              coalesce(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()),
+                              pg_last_wal_replay_lsn()
+                            ), 0
+                          ), 0
+                        )::bigint",
+                &[],
+            )
+            .expect("read independent replay lag")
+            .get(0);
+        if lag.is_some_and(|bytes| bytes > 0) {
+            break lag.unwrap() as u64;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "standby never accumulated a nonzero receive-to-replay backlog"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+
+    let mut source = PgActivitySource::connect(&format!("{standby_dsn} sslmode=disable"))
+        .expect("warden standby source connect");
+    let observed = source
+        .observe()
+        .expect("warden must measure replay lag on a live standby");
+    assert!(
+        observed.replication_lag_bytes >= expected_lag,
+        "replay is paused, so the adapter's later lag sample must not shrink: \
+         independent={expected_lag}, adapter={}",
+        observed.replication_lag_bytes
+    );
+    assert!(observed.replication_lag_bytes > 0);
+    eprintln!(
+        "[warden-it] measured live standby replay backlog={} bytes",
+        observed.replication_lag_bytes
+    );
+
+    standby_admin
+        .batch_execute("SELECT pg_wal_replay_resume()")
+        .expect("resume standby replay");
+    primary
+        .batch_execute("DROP TABLE pgb_warden_lag_fixture")
+        .expect("drop lag fixture");
+    drop(standby);
+}
+
 /// Apply the canonical audit `_meta` schema (the SAME SQL the rest of the system
 /// uses) into the cluster, stripping the psql `\set` meta-command the wire
 /// protocol doesn't understand. After this the audit-writer role + the
@@ -289,13 +441,21 @@ fn warden_terminates_spares_alarms_and_audits_each_action_to_meta() {
 
     // The warden's admin connections carry `application_name=pgb_warden_admin`
     // so the source excludes them and never targets itself.
-    let admin_app_dsn = format!("{dsn} application_name=pgb_warden_admin");
+    let admin_app_dsn = format!("{dsn} application_name=pgb_warden_it_admin");
     let mut test_admin = Client::connect(&admin_app_dsn, NoTls).expect("test admin connect");
 
     // Install the canonical audit `_meta` schema (writer role + append-only
     // table) so the warden can write its enforcement chain to the SAME table the
     // rest of the system uses (#64's unifying anchor will cover these rows).
     apply_audit_schema(&mut test_admin);
+
+    // The hermetic fixture can also prove the lag Adapter against a real
+    // physical standby. Attach mode may point at a managed/external primary
+    // where creating a replica is outside this test's authority, so it skips
+    // only this supplemental assertion.
+    if cluster.owns {
+        prove_nonzero_replay_lag(&mut test_admin, &dsn);
+    }
 
     // --- Fixture: a logical replication slot (the slot-exfil / WAL-DoS watch).
     test_admin
@@ -319,8 +479,26 @@ fn warden_terminates_spares_alarms_and_audits_each_action_to_meta() {
     // --- Build the SAME live seams the binary wires, the proven WardenLoop, and
     //     a PgSink-backed `_meta` audit chain (appended as the WRITER role —
     //     never the audited principal).
-    let source = PgActivitySource::connect(&admin_app_dsn).expect("warden source connect");
-    let killer = PgKiller::connect(&admin_app_dsn).expect("warden killer connect");
+    let warden_dsn = format!("{dsn} sslmode=disable");
+    let mut source = PgActivitySource::connect(&warden_dsn).expect("warden source connect");
+    let observed = source
+        .observe()
+        .expect("the live source must complete all observation queries");
+    let server_is_standby: bool = test_admin
+        .query_one("SELECT pg_is_in_recovery()", &[])
+        .unwrap()
+        .get(0);
+    assert!(!server_is_standby, "the hermetic fixture is a primary");
+    assert_eq!(
+        observed.replication_lag_bytes, 0,
+        "a primary has no receive-to-replay backlog"
+    );
+
+    let mut killer = PgKiller::connect(&warden_dsn).expect("warden killer connect");
+    let false_result = killer
+        .terminate(i32::MAX)
+        .expect_err("a nonexistent backend must return false, never confirmed success");
+    assert!(false_result.contains("returned false"), "{false_result}");
 
     // Ceiling 200ms: both runaways exceed it; only the agent-tagged is killed.
     // slot_alarm=1 so ANY retained WAL alarms; lag_trip=1 with the slot present
@@ -343,7 +521,8 @@ fn warden_terminates_spares_alarms_and_audits_each_action_to_meta() {
     let clock = MockClock::starting_at(1_700_000_000_000);
 
     // Drive ONE audited tick: observe → assess → terminate agent-tagged → trip
-    // breaker → append every action to `_meta`. (Re-driving tick_and_audit is
+    // breaker → append the covered actions from this successful tick to `_meta`.
+    // (Re-driving tick_and_audit is
     // exactly what `run_loop` does each cadence; the IT runs a single tick.)
     let outcome = tick_and_audit(&mut wl, &mut sink, &clock, "warden-it")
         .expect("tick + audit append to _meta");
@@ -440,6 +619,59 @@ fn warden_terminates_spares_alarms_and_audits_each_action_to_meta() {
         "shared backend {shared_pid} must STILL be present (left alone) ✓"
     );
     eprintln!("[warden-it] shared backend {shared_pid} left alone ✓");
+
+    // A connected observer whose backend disappears must surface the next
+    // query failure. The old Implementation converted this into an empty,
+    // apparently healthy observation.
+    let failure_probe_dsn =
+        format!("{dsn} application_name=pgb_warden_failure_probe sslmode=disable");
+    let mut failure_probe =
+        PgActivitySource::connect(&failure_probe_dsn).expect("failure probe connect");
+    let terminated_probe: bool = test_admin
+        .query_one(
+            "SELECT pg_terminate_backend(pid)
+               FROM pg_stat_activity
+              WHERE application_name = 'pgb_warden_failure_probe'
+                AND pid <> pg_backend_pid()",
+            &[],
+        )
+        .expect("terminate failure-probe connection")
+        .get(0);
+    assert!(terminated_probe);
+    let observation_error = failure_probe
+        .observe()
+        .expect_err("a lost observation connection must fail closed");
+    assert!(
+        observation_error.contains("query failed"),
+        "unexpected observation error: {observation_error}"
+    );
+
+    // A live but underprivileged role is also an explicit failure: successful
+    // TCP authentication is not enough to claim the watchdog is ready.
+    test_admin
+        .batch_execute(
+            "DROP ROLE IF EXISTS pgb_warden_underprivileged;
+             CREATE ROLE pgb_warden_underprivileged LOGIN PASSWORD 'warden_test_pw'",
+        )
+        .expect("create underprivileged warden fixture role");
+    let underprivileged_dsn = format!(
+        "{} sslmode=disable",
+        rewrite_role(&dsn, "pgb_warden_underprivileged", "warden_test_pw")
+    );
+    let mut underprivileged =
+        PgActivitySource::connect(&underprivileged_dsn).expect("underprivileged connect");
+    let permission_error = underprivileged
+        .observe()
+        .expect_err("missing observation/signal roles must fail closed");
+    assert!(
+        permission_error.contains("pg_read_all_stats")
+            && permission_error.contains("pg_signal_backend"),
+        "unexpected permission error: {permission_error}"
+    );
+    drop(underprivileged);
+    test_admin
+        .batch_execute("DROP ROLE pgb_warden_underprivileged")
+        .expect("drop underprivileged warden fixture role");
 
     // --- Teardown: terminate the shared sleeper, drop the slot, join threads.
     let _ = test_admin.query("SELECT pg_terminate_backend($1)", &[&shared_pid]);

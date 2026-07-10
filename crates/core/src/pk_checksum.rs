@@ -20,6 +20,7 @@
 //!   (unsafe across the dry-run/apply boundary); the builder returns a typed
 //!   [`ChecksumError::Refused`] instead.
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -29,7 +30,7 @@ use thiserror::Error;
 /// same but have different types (e.g. the integer `1` and the text `"1"`)
 /// produce **different** checksums. This is essential: a drift that swaps an
 /// integer key for a text key with the same digits must not be masked.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum PkValue {
     /// A signed integer key (`smallint`/`int`/`bigint`).
     Int(i64),
@@ -89,7 +90,7 @@ impl PkValue {
 /// key columns **in PK definition order** (column order is significant). A tuple
 /// must be non-empty — an empty tuple means "no PK", which is refused at the
 /// builder level.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PkTuple(Vec<PkValue>);
 
 impl PkTuple {

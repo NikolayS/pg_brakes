@@ -5,26 +5,28 @@
 //! PG_BRAKES_IT=1 cargo test -p pgb-clone-orchestrator --test revert_it -- --nocapture
 //! ```
 //!
-//! This is the **"auto-reverted with a verifiable diff" half of the moat**. It
-//! proves reversibility *against a GOLDEN PROD STATE* (not just a clone):
+//! These are low-level regression tests for operator-invoked inverse execution.
+//! Several fixtures intentionally use triggers, cascades, and broad predicates
+//! that the served v0.1 envelope now refuses; they are not production-write or
+//! broad-reversibility evidence. The tests compare selected table state with a
+//! pre-apply fixture fingerprint:
 //!
 //! 1. seed a deterministic schema (FK parent/child `ON DELETE CASCADE`, a
 //!    trigger-side-effect audit table, a sequence);
-//! 2. checksum the **golden prod state** with an **INDEPENDENT differ** — a
+//! 2. checksum the seeded fixture baseline with a separate Postgres-side comparison — a
 //!    Postgres-side `md5(string_agg(row::text ORDER BY pk))` per table + the
 //!    sequence `last_value` + the audit-table rows — that shares **NO code** with
 //!    the inverse-under-test (SPEC §10.6, avoid circularity);
-//! 3. `guarded_apply` the write (the moat's forward half, already merged);
-//! 4. `revert` the captured typed-inverse (the engine under test);
-//! 5. assert the **target + cascade rows are byte-for-byte == golden** (independent
-//!    differ confirms);
+//! 3. `guarded_apply` the low-level test write;
+//! 4. invoke `revert` with the captured typed inverse;
+//! 5. assert the target + cascade rendered-row fingerprints match the baseline;
 //! 6. assert the documented honest gaps are **NOT restored** (SPEC §1): the
 //!    sequence `last_value` stays advanced, the trigger-audit rows are NOT removed
 //!    (the revert's own re-insert even appends MORE), NOTIFY is not recalled.
 //!
-//! The **MARQUEE** is `t_marquee_no_where_update_balance_zero_auto_reverts`: the
-//! slipped no-`WHERE` `UPDATE accounts SET balance = 0` → applied → auto-reverted →
-//! prod (target + cascade) byte-for-byte == golden.
+//! The legacy marquee applies a no-`WHERE` update through the lower-level engine,
+//! invokes revert, and compares the selected target/cascade tables. That SQL is
+//! outside the current served envelope.
 
 mod common;
 
@@ -39,7 +41,7 @@ use pgb_clone_orchestrator::{PitrConfig, WriteKind, guarded_apply};
 use pgb_core::inverse::{ImageValue, Operation, certify};
 use pgb_core::{
     BlastRadius, InverseKind, NoopBarrier, NotRestored, OpCounts, PkChecksum, PkSetBuilder,
-    PkTuple, PkValue, RefusedOp, SystemClock, WriteCap,
+    PkTuple, PkValue, RefusedOp, RowIdentity, SystemClock, WriteCap,
 };
 use postgres::{Client, NoTls};
 
@@ -75,7 +77,7 @@ fn url_for(admin: &str, dbname: &str) -> String {
 //  an artifact of the same code that produced the inverse (avoid circularity).
 // ===========================================================================
 
-/// An independent, Postgres-computed fingerprint of the golden prod state. Each
+/// A separate Postgres-computed fingerprint of the seeded fixture state. Each
 /// field is a server-side `md5(string_agg(...))` or a raw count / `last_value` —
 /// no Rust checksum code, no shared path with the inverse-under-test.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,7 +184,12 @@ impl RevertConn for PgRevertConn<'_> {
         Ok(())
     }
 
-    fn restore_update(&mut self, relation: &str, rows: &[RevertRow]) -> Result<u64, RevertError> {
+    fn restore_update(
+        &mut self,
+        identity: &RowIdentity,
+        rows: &[RevertRow],
+    ) -> Result<u64, RevertError> {
+        let relation = identity.qualified_sql();
         let mut n = 0u64;
         for r in rows {
             // The pre-image's non-PK columns are the SET list; the PK targets the row.
@@ -210,7 +217,8 @@ impl RevertConn for PgRevertConn<'_> {
                     detail: "missing balance".into(),
                 })?;
             let sql = format!(
-                "UPDATE {relation} SET owner = {owner}, balance = {balance} WHERE id = {id}"
+                "UPDATE {relation} SET owner = {owner}, balance = {balance} WHERE {} = {id}",
+                identity.key_sql()
             );
             let affected = self
                 .client
@@ -221,7 +229,12 @@ impl RevertConn for PgRevertConn<'_> {
         Ok(n)
     }
 
-    fn restore_insert(&mut self, relation: &str, rows: &[RevertRow]) -> Result<u64, RevertError> {
+    fn restore_insert(
+        &mut self,
+        identity: &RowIdentity,
+        rows: &[RevertRow],
+    ) -> Result<u64, RevertError> {
+        let relation = identity.qualified_sql();
         let mut n = 0u64;
         for r in rows {
             let cols: Vec<String> = r.before_image.iter().map(|(c, _)| c.clone()).collect();
@@ -335,13 +348,23 @@ impl ApplyConn for PgApplyConn<'_> {
         self.xact_baseline = self.read_xact_raw()?;
         Ok(())
     }
-    fn apply_forward(
+    fn certified_target(
         &mut self,
         _kind: WriteKind,
         relation: &str,
+    ) -> Result<RowIdentity, ApplyError> {
+        let (schema, table) = relation.split_once('.').unwrap_or(("public", relation));
+        Ok(RowIdentity::new(schema, table, "id"))
+    }
+    fn apply_forward(
+        &mut self,
+        kind: WriteKind,
+        target: &RowIdentity,
         cascade_relations: &[String],
     ) -> Result<ForwardResult, ApplyError> {
+        let relation = target.qualified_sql();
         let mut cascade_preimages: BTreeMap<String, Vec<CapturedRow>> = BTreeMap::new();
+        let mut cascade_identities: BTreeMap<String, RowIdentity> = BTreeMap::new();
         for rel in cascade_relations {
             if let Some(c) = self.cascade.clone()
                 && &c.relation == rel
@@ -372,9 +395,13 @@ impl ApplyConn for PgApplyConn<'_> {
                             ("memo".into(), PkValue::Text(memo)),
                             ("amount".into(), PkValue::Int(amount)),
                         ],
+                        after_image: Vec::new(),
                     });
                 }
                 cascade_preimages.insert(rel.clone(), captured);
+                let (schema, table) = rel.split_once('.').unwrap_or(("public", rel));
+                cascade_identities
+                    .insert(rel.clone(), RowIdentity::new(schema, table, "account_id"));
             }
         }
         let preimage_rows = self
@@ -401,7 +428,7 @@ impl ApplyConn for PgApplyConn<'_> {
                 ],
             );
         }
-        let sql = format!("{} RETURNING id", self.forward_sql);
+        let sql = format!("{} RETURNING id, owner, balance", self.forward_sql);
         let returned = self
             .client
             .query(&sql, &[])
@@ -416,11 +443,22 @@ impl ApplyConn for PgApplyConn<'_> {
             written.push(CapturedRow {
                 pk: PkTuple::single(PkValue::Int(id as i64)),
                 before_image,
+                after_image: if kind == WriteKind::Update {
+                    vec![
+                        ("id".into(), PkValue::Int(id as i64)),
+                        ("owner".into(), PkValue::Text(row.get::<_, String>(1))),
+                        ("balance".into(), PkValue::Int(row.get::<_, i64>(2))),
+                    ]
+                } else {
+                    Vec::new()
+                },
             });
         }
         Ok(ForwardResult {
+            target_identity: target.clone(),
             written,
             cascade_preimages,
+            cascade_identities,
             written_columns: vec![],
         })
     }
@@ -463,7 +501,7 @@ impl ApplyConn for PgApplyConn<'_> {
 
 // ---- grant building (measures the full footprint by a rolled-back rehearsal) ----
 
-fn grant_checksum(url: &str, where_sql: &str) -> PkChecksum {
+fn grant_checksum(url: &str, where_sql: &str) -> (PkChecksum, Vec<PkTuple>) {
     let mut c = Client::connect(url, NoTls).expect("grant connect");
     let rows = c
         .query(
@@ -472,11 +510,14 @@ fn grant_checksum(url: &str, where_sql: &str) -> PkChecksum {
         )
         .unwrap();
     let mut b = PkSetBuilder::for_relation("public.accounts");
+    let mut exact = Vec::with_capacity(rows.len());
     for row in &rows {
         let id: i32 = row.get(0);
-        b.push(PkTuple::single(PkValue::Int(id as i64))).unwrap();
+        let key = PkTuple::single(PkValue::Int(id as i64));
+        b.push(key.clone()).unwrap();
+        exact.push(key);
     }
-    b.finalize().unwrap()
+    (b.finalize().unwrap(), exact)
 }
 
 fn measure_full_effect(url: &str, forward_sql: &str) -> BTreeMap<String, OpCounts> {
@@ -526,7 +567,7 @@ fn grant_for_forward(
     use pgb_core::LockMode;
     use pgb_core::blast_radius::Affected;
 
-    let target_cs = grant_checksum(url, where_sql);
+    let (target_cs, target_exact_keys) = grant_checksum(url, where_sql);
     let mut c = Client::connect(url, NoTls).unwrap();
     let n: i64 = c
         .query_one(
@@ -539,6 +580,8 @@ fn grant_for_forward(
 
     let mut pk_set_checksum = BTreeMap::new();
     pk_set_checksum.insert("public.accounts".to_string(), target_cs.as_prefixed());
+    let mut exact_pk_set_by_table = BTreeMap::new();
+    exact_pk_set_by_table.insert("public.accounts".to_string(), target_exact_keys);
     let mut by_table = BTreeMap::new();
     by_table.insert("public.accounts".to_string(), n);
     let mut cascade_by_table: BTreeMap<String, u64> = BTreeMap::new();
@@ -573,10 +616,12 @@ fn grant_for_forward(
         proposal_id: proposal_id.to_string(),
         clone_lsn: "0/0".into(),
         staleness_lsn_bytes: 0,
+        target_identity: None,
         affected: Affected {
             by_table,
             cascade_by_table,
             pk_set_checksum,
+            exact_pk_set_by_table,
             effect_by_table,
             total_rows,
         },
@@ -593,12 +638,12 @@ fn grant_for_forward(
 }
 
 // ===========================================================================
-//  (1) THE MARQUEE — slipped no-WHERE UPDATE accounts SET balance=0 →
-//      applied → auto-reverted with a verifiable diff → prod == golden.
+//  Legacy low-level regression: no-WHERE UPDATE → operator-invoked revert →
+//  selected table fingerprints match their pre-apply values.
 // ===========================================================================
 
 #[test]
-fn t_marquee_no_where_update_balance_zero_auto_reverts_to_golden() {
+fn t_legacy_no_where_update_operator_revert_restores_captured_rows() {
     let Some((admin, dbname)) = setup("marquee_revert") else {
         return;
     };
@@ -655,7 +700,8 @@ fn t_marquee_no_where_update_balance_zero_auto_reverts_to_golden() {
     let mut revert_client = Client::connect(&url, NoTls).expect("revert connect");
     let report = {
         let mut conn = PgRevertConn::new(&mut revert_client);
-        revert(&applied.inverse, &mut conn).expect("auto-revert must restore the golden state")
+        revert(&applied.inverse, &mut conn)
+            .expect("operator-invoked revert must restore the captured table rows")
     };
     eprintln!(
         "[marquee] reverted {} rows: {:?}",
@@ -669,7 +715,7 @@ fn t_marquee_no_where_update_balance_zero_auto_reverts_to_golden() {
     let after = independent_fingerprint(&url);
     assert_eq!(
         after.accounts_md5, golden.accounts_md5,
-        "MARQUEE: accounts byte-for-byte == golden after auto-revert (independent differ)"
+        "accounts fingerprint equals pre-apply value after operator-invoked revert"
     );
     assert_eq!(
         after.entries_md5, golden.entries_md5,

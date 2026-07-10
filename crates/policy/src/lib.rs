@@ -3,12 +3,11 @@
 //! This crate pins the **one-way-door** contracts (SPEC §15.3) the rest of the
 //! system builds on, even though the engines behind them are fast-follow:
 //!
-//! - [`config`] — the single **`policy.yaml`** model + validation: per-role
-//!   SELECT whitelist, byte/row budgets (single-shot + per-window cumulative),
-//!   autonomy **L0–L2** (§15.1), plus the §12.2 component config and the §14.3
-//!   approver / §10.9 audit-anchor placeholders. The shipped
-//!   `policy.example.yaml` loads and validates; over-permissive configs
-//!   (autonomy L3, negative/zero budgets) are **rejected**.
+//! - [`config`] — the typed `policy.yaml` model: runtime posture/targets and
+//!   per-role budgets, plus forward-compatible placeholders. In particular,
+//!   `select_whitelist` is parsed but not enforced and `autonomy` is validated
+//!   to L0–L2 but does not change runtime authorization. The shipped example
+//!   loads and validates; malformed budgets and autonomy L3 are rejected.
 //! - [`verdict`] — the risk-plane [`Verdict`] with the total order
 //!   `ALLOW < ESCALATE < HOLD < BLOCK` (§13.4 R2), the basis of *tighten-only*.
 //! - [`risk`] — the [`RiskEngine`] trait (`{sql, schema, measured_stats,
@@ -38,10 +37,12 @@ pub mod verdict;
 
 pub use config::{
     ApproverSet, AuditAnchorConfig, AutonomyLevel, CloneConfig, CloneProvider, DsnTarget,
-    PitrConfig, PolicyConfig, PolicyError, ReplicaConfig, ResolvedTarget, RoleBudget, RolePolicy,
-    TargetResolutionError, TargetResolver, WindowBudget,
+    PitrConfig, PolicyConfig, PolicyError, Posture, ReplicaConfig, ResolvedTarget, RoleBudget,
+    RolePolicy, TargetResolutionError, TargetResolver, WindowBudget,
 };
-pub use grant::{GrantBinding, GrantError, GrantToken, InMemoryNonceStore, NonceStore};
+pub use grant::{
+    GrantBinding, GrantError, GrantToken, InMemoryNonceStore, NonceStore, revert_approval_message,
+};
 pub use intent::{
     IntentAnnotation, IntentTiers, ObservedStep, TierT0, TierT1, TierT2, parse_intent_annotation,
     statement_class,

@@ -43,9 +43,9 @@ a permanent regression seed.
 
 ## Proving the teeth
 
-The `classifier` target asserts the **fail-closed safety invariant** directly:
-it stacks a known write (`; DROP TABLE …`, `; UPDATE …`, …) onto the fuzzer's
-text and asserts the result is never `Read`. If the classifier were broken to
-treat a `DROP` as a safe read, this target fails within seconds. Likewise,
-adding a `panic!` to either decoder makes its target fail immediately. CI
-demonstrates this (see PR #42 evidence).
+The `classifier` target asserts one scoped parser invariant directly: it stacks a
+known write (`; DROP TABLE …`, `; UPDATE …`, …) onto the fuzzer's text and
+asserts the result is never `Read`. This tests stacked-statement rejection and
+panic resistance; it does not establish Postgres-native catalog resolution or
+universal classification correctness. The live doctor assessment and
+schema-change controls described in `KNOWN_BYPASSES.md` B9 remain load-bearing.

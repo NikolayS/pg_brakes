@@ -6,10 +6,10 @@
 //! PR2 read path). It asserts:
 //!   1. `initialize` — the handshake completes; the server reports the expected
 //!      protocolVersion, server name, and the `tools` capability.
-//!   2. `tools/list` — ALL nine §4 tools are advertised with correct names +
-//!      object input schemas (with the right required fields).
+//!   2. `tools/list` — the production-read catalog advertises only the five read
+//!      tools, with correct names + object input schemas.
 //!   3. `tools/call whoami` — returns the posture incl. `security_boundary: false`
-//!      and the nine tool names.
+//!      and the same five tool names.
 //!   4. `tools/call query` (PR2 read path): a WRITE is blocked `READ_ONLY` by the
 //!      cooperative classifier fast-path; a CLEAN read passes the fast-path and is
 //!      routed to the proxy (here unwired ⇒ a recoverable `PROXY_UNAVAILABLE`
@@ -20,7 +20,7 @@
 
 use std::collections::BTreeSet;
 
-use pgb_mcp::{PgBrakesMcp, SERVER_NAME, TOOL_NAMES};
+use pgb_mcp::{PgBrakesMcp, SERVER_NAME};
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, ProtocolVersion};
 
@@ -50,7 +50,7 @@ async fn connect() -> rmcp::service::RunningService<rmcp::service::RoleClient, (
 }
 
 #[tokio::test]
-async fn initialize_lists_nine_tools_and_whoami_is_not_a_boundary() {
+async fn production_read_initialize_lists_only_read_tools_and_refuses_direct_write_call() {
     let client = connect().await;
 
     // ---- 1. initialize: the handshake result ----
@@ -66,11 +66,20 @@ async fn initialize_lists_nine_tools_and_whoami_is_not_a_boundary() {
         "server advertises the tools capability"
     );
 
-    // ---- 2. tools/list: all nine §4 tools, with schemas ----
+    // ---- 2. tools/list: only production-read tools, with schemas ----
     let tools = client.list_all_tools().await.expect("tools/list");
     let got: BTreeSet<String> = tools.iter().map(|t| t.name.to_string()).collect();
-    let want: BTreeSet<String> = TOOL_NAMES.iter().map(|s| s.to_string()).collect();
-    assert_eq!(got, want, "exactly the nine §4 tool names are advertised");
+    let want = [
+        "whoami",
+        "discover_schema",
+        "query",
+        "explain_plan",
+        "get_audit",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(got, want, "production-read advertises only read tools");
 
     for t in &tools {
         let schema = &*t.input_schema;
@@ -81,7 +90,7 @@ async fn initialize_lists_nine_tools_and_whoami_is_not_a_boundary() {
             t.name
         );
     }
-    // `query` requires `sql`; `apply_write` requires `proposal_id`.
+    // `query` requires `sql`.
     let query = tools.iter().find(|t| t.name == "query").unwrap();
     let required: Vec<&str> = query.input_schema["required"]
         .as_array()
@@ -109,8 +118,20 @@ async fn initialize_lists_nine_tools_and_whoami_is_not_a_boundary() {
     assert_eq!(sc["role"], serde_json::json!("pgb_agent"));
     assert_eq!(
         sc["tools"].as_array().unwrap().len(),
-        9,
-        "whoami reports the nine tools"
+        5,
+        "whoami reports the posture-filtered tools"
+    );
+
+    // Catalog omission is not the only guard. A client that knows a write-tool
+    // name and bypasses tools/list still receives a fail-closed denial.
+    let direct_write = client
+        .call_tool(CallToolRequestParams::new("propose_write"))
+        .await
+        .expect("direct write call returns a structured denial");
+    assert_eq!(direct_write.is_error, Some(true));
+    assert_eq!(
+        direct_write.structured_content.unwrap()["code"],
+        serde_json::json!("WRITE_TOOLS_DISABLED")
     );
 
     // ---- 4. tools/call query: PR2 read path through the (here-unwired) proxy ----
