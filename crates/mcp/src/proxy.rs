@@ -1,8 +1,8 @@
 //! The LIVE wire to `pgb-proxy` — the read path's real boundary (SPEC §3 layer 2).
 //!
 //! Every read the MCP server performs goes through a Postgres wire connection to
-//! the **proxy's agent endpoint**, NOT raw PG. In production that endpoint is the
-//! Apache Rust `pgb-proxy` (proxy + warden + WALL = the real boundary); the proxy
+//! the **proxy's agent endpoint**, NOT raw PG. In a Production Read evaluation,
+//! that endpoint is `pgb-proxy`; the proxy
 //! is what enforces extended-protocol-only / read-only / budgets / audit. This
 //! module is the Rust analogue of the original non-Rust `PgProxyTransport`: it speaks
 //! `tokio-postgres` to the proxy and surfaces what the proxy returns.
@@ -14,7 +14,7 @@
 //! through the proxy and maps the proxy's denials into the recoverable block
 //! contract.
 //!
-//! ## Lazy-connect + crash-proof loss handling (the #84 lesson, in Rust)
+//! ## Lazy connection and connection-loss handling
 //! - **Lazy-connect:** the transport does NOT die if the proxy is down. The first
 //!   read dials; a failed dial is a *recoverable* [`BlockContract::proxy_unavailable`]
 //!   block, and the next read re-dials.

@@ -1,5 +1,5 @@
-//! The end-to-end §14 approval flow (SPEC §14.3) — the orchestration that wires
-//! the parts together and **audits every step**.
+//! The end-to-end §14 approval flow: orchestration plus covered lifecycle audit
+//! records.
 //!
 //! [`ApprovalFlow`] owns the moving pieces and exposes the three operations of
 //! the MVP authorization lifecycle:
@@ -16,10 +16,9 @@
 //!    nonce + clock (reusing `pgb_policy`'s crypto, not reimplementing it). Any
 //!    tampered bound field, replay, or expiry rejects.
 //!
-//! Every operation appends a tamper-evident audit record (SPEC §14.3 — "request,
-//! approver identity, decision, grant, scope, expiry … in the audit"). The audit
-//! chain is the hash-chained `pgb_audit` log; the in-memory sink is used here
-//! single-process.
+//! These three operations append their modeled lifecycle records to the configured
+//! `pgb_audit` sink. This in-process flow does not imply complete runtime action
+//! coverage or atomic co-commit with application-data mutations.
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 
@@ -323,6 +322,7 @@ impl<S: Sink, W: WebhookSender, N: NonceStore> ApprovalFlow<S, W, N> {
             write_safety: WriteSafetyRefs {
                 dry_run_id: proposal_id.map(str::to_string),
                 blast_radius_ref: None,
+                ..WriteSafetyRefs::default()
             },
         };
         // The audit append is itself fail-closed in spirit: an in-memory sink

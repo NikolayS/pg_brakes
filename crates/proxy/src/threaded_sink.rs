@@ -7,7 +7,7 @@
 //! `postgres` crate, whose client drives its OWN internal tokio runtime via
 //! `block_on`. The proxy serves connections on a multi-threaded tokio runtime and
 //! the `Recorder` appends a gate verdict **synchronously from inside an async
-//! task** on every statement. Calling the sync client there panics with
+//! task** for each recorded proxy verdict. Calling the sync client there panics with
 //! "Cannot start a runtime from within a runtime" (a `block_on` is forbidden while
 //! a runtime is entered). The proxy binary was only ever exercised with the
 //! in-memory sink before, so this never surfaced until it was launched as a real

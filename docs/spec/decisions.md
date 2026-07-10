@@ -1,5 +1,10 @@
 # pg_brakes — Decisions (SamoSpec)
 
+> **Historical decision record.** Preserved as the rationale for the original
+> frozen specification. Later posture and guarantee decisions are recorded in
+> [`ADR-0001`](../adr/0001-v0-1-safety-postures.md) and the generated
+> [`capability table`](../capabilities.md).
+
 Accepted / rejected / deferred decisions with rationale. Paired with SPEC.md **v0.7** — **CONVERGED**
 across 4 review rounds (security/ops · QA/testability · buildability; round-3 BLOCKING resolved, round-4
 MINORs closed). MVP build-ready pending founder review + 1 DECISION (LLM posture sequencing §15.4).

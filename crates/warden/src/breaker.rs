@@ -1,6 +1,4 @@
-//! The authenticated circuit breaker (SPEC §3 "owns the circuit breaker
-//! (authenticated warden→proxy)", §10.9 "breaker state not writable by
-//! agent/operator principal").
+//! In-process circuit-breaker state model.
 //!
 //! ## What this is
 //! A three-state breaker — **Closed → Open → HalfOpen → (Closed | Open)** —
@@ -8,61 +6,45 @@
 //! so trips and recovery are driven by **event order**, never a wall clock
 //! (deterministic, replayable tests; SPEC §10.4).
 //!
-//! ## Authentication / non-forgeability (the §10.9 invariant)
-//! Only a holder of the **warden principal** may mutate breaker state. We model
-//! the warden↔proxy channel's mutual-auth (mTLS, §10.9) at the type level: a
-//! state transition requires a [`WardenCredential`] that **cannot be
-//! constructed by the agent or operator principal**. The credential is minted
-//! once, in-process, by [`WardenCredential::mint`]; there is no public
-//! constructor and no `Deserialize`, so a breaker command arriving over the
-//! wire from an agent/operator carries no way to forge one. `trip`/`force_close`
-//! reject any other [`Principal`]. This is the **documented MVP interface** for
-//! the mTLS channel: the *state correctness + non-forgeability* are real and
-//! tested here. As of S5 (#65) the running warden **trips and audits** this
-//! breaker (a `BREAKER_TRIP` record on the `_meta` chain), but the **proxy-side
-//! wiring that consumes this state to actually shed traffic is still deferred**
-//! (#52 authorized the deferral; see `docs/spec/SPEC.amendments.md` §S5) — no
-//! running proxy reads it yet.
+//! A transition requires a [`WardenCredential`] marker, and a separate modeled
+//! path rejects non-warden [`Principal`] labels. The marker is publicly mintable
+//! by trusted in-process Rust callers; this is API discipline for tests and the
+//! running warden, not authentication, non-forgeability, mTLS, or an authorization
+//! boundary. The running warden trips and audits this local state, but no proxy
+//! consumes it and no live traffic is shed.
 
 use pgb_core::Clock;
 
-/// Who is asking to change breaker state. Only [`Principal::Warden`] is allowed;
-/// the others model the agent / operator principals that must **never** be able
-/// to forge a trip or a reset (SPEC §10.9).
+/// A label used by the modeled unauthenticated transition path. It is not an
+/// authenticated runtime identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Principal {
     /// The warden itself (the only principal allowed to mutate breaker state).
     Warden,
     /// The agent principal (the hardened DB role / proxy client). Forbidden.
     Agent,
-    /// A human/automation operator principal. Forbidden from forging breaker
-    /// state — recovery is a warden decision, not an operator override of the
-    /// authenticated state machine.
+    /// A modeled human/automation operator label.
     Operator,
 }
 
-/// An unforgeable capability proving the holder is the warden principal.
+/// Marker required by the normal in-process transition methods.
 ///
-/// There is **no public constructor**, no `Clone` from raw parts, and crucially
-/// no `Serialize`/`Deserialize`: a breaker command decoded from an
-/// agent/operator-controlled byte stream cannot materialise one. In the full
-/// system this maps to the mutually-authenticated (mTLS, SPEC §10.9) warden→proxy
-/// channel; here it is the in-process proof that gates [`CircuitBreaker`].
+/// [`mint`](WardenCredential::mint) is public, so any Rust caller with access to
+/// this crate can create one. It is deliberately not serializable, but that alone
+/// does not implement an authenticated process or network boundary.
 #[derive(Debug)]
 pub struct WardenCredential {
-    /// Private witness; the unit field keeps the struct non-constructible
-    /// outside this module.
+    /// Private witness; callers construct the marker through [`Self::mint`].
     _seal: (),
 }
 
 impl WardenCredential {
-    /// Mint the warden's credential. Called **once**, in-process, by the warden
-    /// at start-up. Not reachable from any deserialized/wire input.
+    /// Mint an in-process warden marker. This does not authenticate the caller.
     pub fn mint() -> WardenCredential {
         WardenCredential { _seal: () }
     }
 
-    /// The principal a credential holder authenticates as (always the warden).
+    /// The modeled principal represented by this marker (always the warden).
     pub fn principal(&self) -> Principal {
         Principal::Warden
     }
@@ -72,10 +54,10 @@ impl WardenCredential {
 /// opened so the cooldown is computed against the injected clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BreakerState {
-    /// Healthy: traffic is *intended* to flow (proxy-side wiring deferred — #52).
+    /// Healthy in the local model. This does not control proxy traffic.
     Closed,
-    /// Tripped: traffic is *intended* to be shed once the proxy consumes this
-    /// state (proxy-side wiring deferred — #52). `opened_at_millis` is the
+    /// Tripped in the local model. The proxy does not consume this state.
+    /// `opened_at_millis` is the
     /// monotonic reading when it opened; the cooldown is measured from it.
     Open {
         /// Monotonic ms when the breaker opened (for the cooldown window).
@@ -114,12 +96,12 @@ pub enum TripReason {
     },
 }
 
-/// An attempt to mutate breaker state by a principal that is not the warden.
+/// A modeled attempt to mutate state without the warden marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("breaker state is not writable by the {0:?} principal (SPEC §10.9)")]
 pub struct ForgeryRejected(pub Principal);
 
-/// The authenticated circuit breaker.
+/// The in-process circuit-breaker state machine.
 #[derive(Debug)]
 pub struct CircuitBreaker {
     state: BreakerState,
@@ -143,7 +125,8 @@ impl CircuitBreaker {
         self.state
     }
 
-    /// Is traffic currently allowed through? (`Closed` or `HalfOpen` probe.)
+    /// Whether the local model is in a traffic-allowing state. No running proxy
+    /// consults this value.
     pub fn allows_traffic(&self) -> bool {
         !matches!(self.state, BreakerState::Open { .. })
     }
@@ -153,8 +136,7 @@ impl CircuitBreaker {
         self.last_trip_reason.as_ref()
     }
 
-    /// **Authenticated** trip. Requires the warden credential; any attempt by a
-    /// non-warden [`Principal`] is rejected (SPEC §10.9, non-forgeable).
+    /// Trip through the marker-gated in-process path.
     ///
     /// Idempotent while already open: re-tripping refreshes the reason but does
     /// not reset the cooldown clock.
@@ -164,7 +146,7 @@ impl CircuitBreaker {
         reason: TripReason,
         clock: &dyn Clock,
     ) -> Result<(), ForgeryRejected> {
-        // The credential proves warden; this assertion documents the gate.
+        // The marker identifies the modeled warden path; it is not authentication.
         if who.principal() != Principal::Warden {
             return Err(ForgeryRejected(who.principal()));
         }
@@ -177,15 +159,13 @@ impl CircuitBreaker {
         Ok(())
     }
 
-    /// Reject a breaker mutation attempted by a non-warden principal **without**
-    /// a credential — the wire path an agent/operator would take. Always fails;
-    /// this is the type-level proof that forged commands can't move state.
+    /// Reject a modeled mutation attempted without the marker. Always fails.
+    /// No wire path or authenticated channel is implemented by this method.
     ///
     /// Returns the [`ForgeryRejected`] error and leaves state untouched.
     pub fn trip_unauthenticated(&mut self, who: Principal) -> Result<(), ForgeryRejected> {
         // No credential is accepted here regardless of `who`; even passing
-        // `Principal::Warden` fails, because a real warden always presents its
-        // minted credential via `trip`. This models "no forgeable path".
+        // `Principal::Warden` fails because the modeled normal path uses `trip`.
         Err(ForgeryRejected(who))
     }
 
@@ -202,7 +182,7 @@ impl CircuitBreaker {
     }
 
     /// Record a successful recovery probe while HalfOpen → close the breaker.
-    /// Requires the warden credential (recovery is an authenticated decision).
+    /// Requires the in-process warden marker.
     pub fn record_probe_success(&mut self, who: &WardenCredential) -> Result<(), ForgeryRejected> {
         if who.principal() != Principal::Warden {
             return Err(ForgeryRejected(who.principal()));
@@ -239,14 +219,14 @@ mod tests {
     use pgb_core::MockClock;
 
     #[test]
-    fn fresh_breaker_is_closed_and_allows_traffic() {
+    fn fresh_breaker_is_closed_and_model_reports_allow() {
         let b = CircuitBreaker::new(30_000);
         assert_eq!(b.state(), BreakerState::Closed);
         assert!(b.allows_traffic());
     }
 
     #[test]
-    fn warden_can_trip_and_traffic_is_shed() {
+    fn warden_marker_opens_the_local_model() {
         let clock = MockClock::starting_at(1_000);
         let cred = WardenCredential::mint();
         let mut b = CircuitBreaker::new(30_000);
@@ -273,9 +253,9 @@ mod tests {
     }
 
     #[test]
-    fn agent_principal_cannot_forge_a_trip() {
-        // The §10.9 invariant: an unauthenticated command (the wire path an
-        // agent would take) can never move breaker state.
+    fn modeled_agent_label_without_marker_cannot_trip() {
+        // This checks the explicit marker-less API branch, not an external
+        // authentication boundary.
         let mut b = CircuitBreaker::new(30_000);
         let err = b.trip_unauthenticated(Principal::Agent).unwrap_err();
         assert_eq!(err, ForgeryRejected(Principal::Agent));
@@ -283,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn operator_principal_cannot_forge_a_trip() {
+    fn modeled_operator_label_without_marker_cannot_trip() {
         let mut b = CircuitBreaker::new(30_000);
         let err = b.trip_unauthenticated(Principal::Operator).unwrap_err();
         assert_eq!(err, ForgeryRejected(Principal::Operator));
@@ -291,8 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn even_claiming_warden_without_a_credential_is_rejected() {
-        // The credential — not a bare enum — is the proof. You cannot forge one.
+    fn modeled_warden_label_without_marker_is_rejected() {
         let mut b = CircuitBreaker::new(30_000);
         assert!(b.trip_unauthenticated(Principal::Warden).is_err());
         assert_eq!(b.state(), BreakerState::Closed);
@@ -388,8 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn non_warden_cannot_force_recovery() {
-        // Recovery is an authenticated decision too — an operator can't reset.
+    fn marker_drives_the_local_recovery_transition() {
         let clock = MockClock::new();
         let cred = WardenCredential::mint();
         let mut b = CircuitBreaker::new(1_000);
@@ -404,9 +382,8 @@ mod tests {
         .unwrap();
         clock.advance(1_000);
         b.tick(&clock);
-        // Build a "fake" credential? Impossible — there's no constructor. The
-        // only way to call record_probe_success is with a real minted cred.
-        // This test documents that recovery requires the warden credential.
+        // The modeled transition API requires a marker, which is publicly
+        // mintable by trusted Rust callers and is not external authentication.
         assert!(b.record_probe_success(&cred).is_ok());
     }
 }

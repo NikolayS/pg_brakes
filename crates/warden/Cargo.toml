@@ -1,6 +1,6 @@
 [package]
 name = "pgb-warden"
-description = "pg_brakes warden binary: out-of-band watchdog that kills agent-tagged runaways and owns the circuit breaker."
+description = "pg_brakes warden binary: out-of-band watchdog that kills agent-tagged runaways and audits local breaker state."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -24,7 +24,7 @@ path = "src/main.rs"
 # (`--no-default-features`). The shipped binary + the env-gated integration test
 # (`PG_BRAKES_IT=1`) both need this feature; it is on by default.
 default = ["pg"]
-pg = ["dep:postgres", "pgb-audit/pg"]
+pg = ["dep:postgres", "dep:pgb-pg-client", "pgb-audit/pg"]
 
 [dependencies]
 pgb-core = { path = "../core" }
@@ -42,6 +42,7 @@ thiserror = "2"
 # client the proxy + audit `_meta` sink use, so it adds no new license surface and
 # keeps `cargo deny check` green. Feature-gated so the pure logic builds without it.
 postgres = { version = "0.19", optional = true }
+pgb-pg-client = { path = "../pg-client", optional = true }
 
 [dev-dependencies]
 # The ONE shared PG bin-dir resolver every env-gated IT calls (issue #44), so

@@ -10,11 +10,15 @@ members = [
     "crates/clone-orchestrator",
     "crates/pgwire",
     "crates/audit",
+    # One synchronous PostgreSQL transport seam shared by every control-plane
+    # component. TCP is certificate-validated TLS by default; plaintext TCP is
+    # an explicit Development-only escape hatch enforced by each binary.
+    "crates/pg-client",
     "crates/cli",
     # The write-path daemon (issue #67, S5): a long-lived process owning the
     # propose→dry_run→approve→apply lifecycle over a Unix-domain socket
     # (line-delimited JSON-RPC 2.0), driving the merged grant-gated apply floor
-    # (guarded_apply_with_grant). The production analog of the TS FakeCore; the
+    # (guarded_apply_with_grant). The current Rust successor to the TS FakeCore; the
     # MCP server's ApplydCore wires to it. NOT TCP, NOT agent-reachable.
     # publish = false.
     "crates/applyd",

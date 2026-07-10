@@ -1,17 +1,14 @@
-//! One **generic webhook POST** of the approval-request payload (SPEC §14.3 MVP).
+//! Optional generic webhook Adapter for approval-request notifications.
 //!
-//! The MVP delivers a blocked-and-routed request out-of-band via a *single,
-//! documented, generic* webhook: an HTTP `POST` of the request payload as JSON.
-//! Customers wire Slack / email / PagerDuty themselves on the receiving end — we
-//! deliberately do **not** ship per-vendor connectors (those are fast-follow,
-//! SPEC §14.3).
+//! The live applyd currently uses a recording/no-delivery Adapter and exposes a
+//! pull-based operator flow (`inspect_approval` over its owner-only Unix socket).
+//! This module preserves the generic JSON notification seam for local relays and
+//! tests; it is not a production delivery claim.
 //!
 //! Delivery is behind the [`WebhookSender`] trait so the transport is
-//! injectable: production uses [`HttpWebhookSender`] (a tiny, dependency-free
-//! HTTP/1.1 `POST` over `std::net::TcpStream` — no async runtime, no new HTTP
-//! crate), and tests use either a recording fake or a real local stub server on
-//! an ephemeral `127.0.0.1` port. The webhook never targets an external endpoint
-//! in tests.
+//! injectable. [`HttpWebhookSender`] is a tiny plaintext HTTP/1.1 Adapter for a
+//! trusted local relay; it must not be presented as authenticated HTTPS delivery.
+//! Tests use either a recording fake or a local stub on an ephemeral loopback port.
 //!
 //! Failure posture: webhook delivery is **best-effort notification, not a
 //! gate**. The authorization decision is made by the signed grant; a failed POST
@@ -84,8 +81,8 @@ pub enum WebhookError {
 
 /// The generic webhook transport seam (SPEC §14.3 MVP — one generic webhook).
 ///
-/// Object-safe so the transport can be swapped (`Box<dyn WebhookSender>`): the
-/// HTTP impl in production, a recording fake or a local stub in tests.
+/// Object-safe so the transport can be swapped (`Box<dyn WebhookSender>`): a
+/// trusted-local HTTP relay, recording fake, or local stub in tests.
 pub trait WebhookSender {
     /// Deliver the payload. `Ok(())` on a 2xx response; any error is surfaced to
     /// the caller (and audited) but does **not** affect the authorization
@@ -93,13 +90,11 @@ pub trait WebhookSender {
     fn send(&self, payload: &WebhookPayload) -> Result<(), WebhookError>;
 }
 
-/// A dependency-free HTTP/1.1 `POST` sender (SPEC §14.3 MVP generic webhook).
+/// A dependency-free HTTP/1.1 `POST` sender for trusted local relays.
 ///
-/// Writes a minimal `POST` request to `http://host:port/path` over a plain
-/// [`TcpStream`] and reads back the status line. This avoids pulling a heavy
-/// async HTTP crate into the CLI for a single fire-and-forget POST. TLS / richer
-/// transports are a fast-follow if a customer needs `https` directly (most front
-/// it with a local relay).
+/// Writes a minimal request over a plain [`TcpStream`]. It does not provide TLS,
+/// server authentication, or request signing, so production applyd does not wire
+/// it directly to an untrusted network.
 #[derive(Debug, Clone)]
 pub struct HttpWebhookSender {
     url: String,

@@ -1,5 +1,5 @@
-//! The external WORM / transparency-log **anchor** of the chain head, on an
-//! interval (SPEC §3, §4, §10.9; issue #54, S4).
+//! Signed chain-head anchoring and the local Development Anchor Adapter
+//! (SPEC §3, §4, §10.9; issue #54, S4).
 //!
 //! # Why an external anchor at all
 //! S1's hash chain (`crate::chain`) detects *within-chain* tampering: edit or
@@ -7,24 +7,26 @@
 //! **owns the audit table** and rewrites the *entire* chain consistently —
 //! re-hashing and re-linking every record around their edit. The rewritten chain
 //! verifies clean on its own (`verify_chain` is happy), because every link is
-//! internally consistent. That is the gap this module closes.
+//! internally consistent. A production Adapter with independent retention is the
+//! intended way to close that gap; the shipped local Adapter detects only while
+//! its file and HMAC secret remain trustworthy.
 //!
-//! # The defence
+//! # The intended production defence
 //! Periodically — on an interval driven by `core::Clock` (monotonic, mockable) —
 //! we take the current chain **head** (`record_hash` of the last record), sign it
 //! with a KMS key the DB operator cannot reach ([`crate::kms`]), and publish the
-//! signed head to an **append-only / WORM** sink with independent retention
-//! ([`WormAnchor`]). To pass off a rewritten chain the attacker would need an
+//! signed head to an append-only sink with independent retention. To pass off a rewritten chain the attacker would need an
 //! anchor entry that signs *their* head — but they cannot mint a valid signature
 //! (no key), and they cannot delete/replace the already-published honest entry
-//! (the sink is append-only/WORM). So [`verify_against_anchor`] catches the
+//! (the retained sink is independently protected). So [`verify_against_anchor`] catches the
 //! full-chain rewrite as a [`AnchorVerification::HeadMismatch`].
 //!
-//! # What is in the MVP vs production
-//! - **Local WORM stand-in:** [`WormAnchor`] — an in-memory, append-only log,
-//!   optionally backed by an append-only **file** ([`WormAnchor::open_file`]) to
-//!   model object-lock / independent retention. The local impl exposes **no**
-//!   mutate/delete method, mirroring object-lock.
+//! # What is shipped vs production
+//! - **Development Anchor:** [`WormAnchor`] (historical type name) is an
+//!   in-memory append-only log optionally backed by an ordinary local file
+//!   ([`WormAnchor::open_file`]). The Rust Interface exposes no mutation method,
+//!   but an operator can edit or delete the file and establish a new baseline.
+//!   It persists across restart; it does not provide independent retention.
 //! - **Production target (documented, not built here):** an S3 bucket with
 //!   **Object Lock (compliance mode)** or a **transparency log** (e.g. an
 //!   append-only Merkle log), with retention independent of the DB operator and
@@ -75,9 +77,8 @@ pub enum AnchorError {
     #[error("no anchor has been published yet")]
     NoAnchor,
     /// The anchored head carries a signature that does not verify under the KMS
-    /// key — the anchor entry itself was tampered with (a head swapped in without
-    /// a valid signature). This is the WORM-tamper case.
-    #[error("anchored head signature is invalid (anchor tampered): seq {seq}")]
+    /// key. This may be tampering, wrong/rotated key material, or corruption.
+    #[error("anchored head signature is invalid: seq {seq}")]
     BadSignature {
         /// The `seq` of the anchor entry whose signature failed.
         seq: u64,
@@ -92,14 +93,15 @@ pub enum AnchorError {
 /// The outcome of verifying a chain against its latest anchored head.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnchorVerification {
-    /// The chain's current head matches the (validly-signed) anchored head — the
-    /// chain has not been rewritten since it was anchored.
+    /// The chain's current head matches the signed head currently held by the
+    /// configured Adapter. With the local Adapter, this conclusion depends on the
+    /// file and HMAC secret having remained trustworthy.
     Verified,
     /// The chain's current head does **not** match the anchored head: the chain
     /// was rewritten (or truncated/extended) after anchoring. This is the
     /// full-chain-rewrite detection.
     HeadMismatch {
-        /// The head the WORM anchor pins (the honest, signed one).
+        /// The head the anchor pins (the signed one).
         anchored_head: String,
         /// The head the presented chain actually has now.
         actual_head: String,
@@ -129,28 +131,30 @@ pub fn head_of(records: &[AuditRecord]) -> (String, u64, u64) {
     }
 }
 
-/// Errors specific to the **file-backed** WORM stand-in.
+/// Errors specific to the file-backed Development Anchor (historical type name).
 #[derive(Debug, thiserror::Error)]
 pub enum WormAnchorError {
     /// An I/O error opening/reading/appending the anchor file.
-    #[error("worm anchor file io error: {source}")]
+    #[error("development anchor file io error: {source}")]
     Io {
         /// The underlying I/O error.
         #[from]
         source: std::io::Error,
     },
     /// A line in the anchor file was not valid anchor-entry JSON.
-    #[error("corrupt worm anchor file (bad entry json): {0}")]
+    #[error("corrupt development anchor file (bad entry json): {0}")]
     Corrupt(String),
 }
 
-/// An append-only / WORM sink for anchor entries (the local stand-in).
+/// A local append-only-through-this-Interface sink for anchor entries.
 ///
-/// Models object-lock: [`append`](WormAnchor::append) adds an entry,
+/// [`append`](WormAnchor::append) adds an entry,
 /// [`entries`](WormAnchor::entries) / [`latest`](WormAnchor::latest) read them,
 /// and there is **no** method to mutate or delete a published entry. An optional
-/// file backing ([`open_file`](WormAnchor::open_file)) gives independent
-/// retention across process restarts.
+/// file backing ([`open_file`](WormAnchor::open_file)) persists entries across
+/// process restarts. The file remains editable/deletable out of band and is not
+/// WORM or independent retention. `WormAnchor` is retained as the historical
+/// public type name.
 ///
 /// It also (optionally) holds a **verifier** capability so the no-arg
 /// [`verify_against_anchor`] can check signatures; this is set when an
@@ -164,7 +168,7 @@ pub struct WormAnchor {
     /// Set when this anchor was written through an `Anchorer`; lets the no-arg
     /// verifier check signatures. Never persisted.
     verifier: Option<LocalKms>,
-    /// File backing for independent retention, if opened via `open_file`.
+    /// Ordinary persistent file backing, if opened via `open_file`.
     file_path: Option<PathBuf>,
 }
 
@@ -179,7 +183,7 @@ impl std::fmt::Debug for WormAnchor {
 }
 
 impl WormAnchor {
-    /// A fresh, empty in-memory WORM anchor.
+    /// A fresh, empty in-memory Development Anchor.
     pub fn new() -> Self {
         WormAnchor {
             entries: Vec::new(),
@@ -188,9 +192,9 @@ impl WormAnchor {
         }
     }
 
-    /// Open (or create) an append-only file-backed WORM anchor at `path`,
-    /// loading any already-published entries. Opening **never truncates** — it is
-    /// idempotent and preserves existing entries (independent retention).
+    /// Open (or create) the ordinary file-backed Development Anchor at `path`,
+    /// loading any already-published entries. This method never truncates, but
+    /// other processes/operators can still edit or delete the file.
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, WormAnchorError> {
         let path = path.as_ref().to_path_buf();
         let mut entries = Vec::new();
@@ -208,8 +212,8 @@ impl WormAnchor {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Create the file now so the directory error (if any) surfaces at
-                // open time, matching the "object-lock target exists" semantics.
+                // Create the ordinary local file now so directory/permission
+                // errors surface at open time.
                 std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
@@ -234,9 +238,11 @@ impl WormAnchor {
         self.entries.last()
     }
 
-    /// Append a signed anchor entry. **Append-only** — there is no delete/mutate.
-    /// If file-backed, the entry is also appended to the file (one JSON object
-    /// per line), giving independent retention.
+    /// Append a signed anchor entry through this API. If file-backed, the entry
+    /// is also appended to the ordinary local file (one JSON object per line).
+    /// The API exposes no delete/mutate method, but an OS-level actor can still
+    /// edit or remove that file; it provides persistence, not independent
+    /// retention.
     pub fn append(&mut self, entry: AnchorEntry) -> Result<(), WormAnchorError> {
         if let Some(path) = &self.file_path {
             let mut f = std::fs::OpenOptions::new().append(true).open(path)?;
@@ -352,7 +358,7 @@ impl Anchorer {
     }
 }
 
-/// Verify `chain` against its latest WORM-anchored head, using the verifier the
+/// Verify `chain` against its latest anchored head, using the verifier the
 /// anchor carries (set when an [`Anchorer`] published through it).
 ///
 /// Returns [`AnchorVerification::Verified`] when the current head matches the
@@ -368,7 +374,7 @@ pub fn verify_against_anchor(
     verify_records_against_anchor(chain.records(), worm)
 }
 
-/// Verify `chain` against its latest WORM-anchored head using an **explicit**
+/// Verify `chain` against its latest anchored head using an **explicit**
 /// KMS verifier (needed when the anchor was loaded from a file and carries no
 /// embedded verifier). Same outcomes as [`verify_against_anchor`].
 pub fn verify_against_anchor_with(
@@ -380,7 +386,7 @@ pub fn verify_against_anchor_with(
 }
 
 /// Verify a **record slice** (e.g. the rows read back from the persistent
-/// `_meta` sink) against its latest WORM-anchored head, using the verifier the
+/// `_meta` sink) against its latest anchored head, using the verifier the
 /// anchor carries.
 ///
 /// This is the **fail-closed startup check** the proxy/CLI run on boot: load the
@@ -399,7 +405,7 @@ pub fn verify_records_against_anchor(
     }
 }
 
-/// Verify a **record slice** against its latest WORM-anchored head using an
+/// Verify a **record slice** against its latest anchored head using an
 /// **explicit** KMS verifier (needed when the anchor was loaded from a file and
 /// carries no embedded verifier). Same outcomes as
 /// [`verify_records_against_anchor`].

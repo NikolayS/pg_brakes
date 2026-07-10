@@ -1,9 +1,9 @@
 //! The append-only audit record and its canonical, hashable encoding
 //! (SPEC §4 "Audit", §10.9, §5 hash-chain integrity).
 //!
-//! Each record captures **one decision about one statement** — including the
-//! ones that were blocked or rejected (SPEC §4: "Records every statement incl.
-//! rejects"). The record carries everything needed to reconstruct *what* the
+//! Each record captures one covered decision about one statement, including
+//! blocked or rejected decisions when the enforcement path appends them. The
+//! record carries the fields needed to reconstruct *what* the
 //! agent asked for, *who* asked, *what we decided and why*, the logged T0–T2
 //! intent context, and the **chain links** (`prev_hash`, `record_hash`).
 //!
@@ -94,13 +94,25 @@ pub struct WriteSafetyRefs {
     /// was performed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blast_radius_ref: Option<String>,
+    /// Durable Recovery Receipt associated with this write attempt, if one was
+    /// staged before the primary transaction committed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_id: Option<String>,
+    /// SHA-256 digest of the canonical typed inverse staged for recovery. This
+    /// binds pre-commit intent evidence to the exact recovery payload without
+    /// placing sensitive row pre-images in the ordinary audit chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inverse_digest: Option<String>,
 }
 
 impl WriteSafetyRefs {
     /// Whether no write-safety references were attached (keeps the serialized
     /// row minimal for read-path actions).
     pub fn is_empty(&self) -> bool {
-        self.dry_run_id.is_none() && self.blast_radius_ref.is_none()
+        self.dry_run_id.is_none()
+            && self.blast_radius_ref.is_none()
+            && self.recovery_id.is_none()
+            && self.inverse_digest.is_none()
     }
 }
 

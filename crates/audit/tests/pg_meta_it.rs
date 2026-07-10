@@ -117,6 +117,12 @@ fn agent_pgurl(dbname: &str) -> String {
     rewrite_role(&url, "pgb_agent", "pgb_agent_dev_pw")
 }
 
+/// The exact SELECT-only credential passed to the MCP process.
+fn reader_pgurl(dbname: &str) -> String {
+    let url = rewrite_db(&admin_pgurl(), dbname);
+    rewrite_role(&url, "pgb_audit_reader", "pgb_audit_reader_dev_pw")
+}
+
 /// Swap the `dbname=` in a keyword/value DSN.
 fn rewrite_db(dsn: &str, dbname: &str) -> String {
     let mut parts: Vec<String> = dsn
@@ -315,6 +321,74 @@ fn audited_principal_cannot_write_audit_table() {
 
     eprintln!(
         "[it] audited principal pgb_agent: INSERT/UPDATE/DELETE/TRUNCATE on the audit table ALL DENIED"
+    );
+}
+
+#[test]
+fn mcp_reader_is_confined_to_the_audit_tail() {
+    if !it_enabled() {
+        eprintln!("[skip] set PG_BRAKES_IT=1 to run the MCP reader confinement test");
+        return;
+    }
+    let (dbname, mut admin) = setup_fresh_db("reader");
+
+    // Prove that the migration's ALTER DEFAULT PRIVILEGES also covers user code
+    // created after the migration, not only the two trigger functions that already
+    // existed when REVOKE EXECUTE ON ALL FUNCTIONS ran.
+    admin
+        .batch_execute(
+            "CREATE FUNCTION pgb_audit.reader_probe() RETURNS integer \
+             LANGUAGE sql AS 'SELECT 1'; \
+             CREATE PROCEDURE pgb_audit.reader_probe_procedure() \
+             LANGUAGE sql AS 'SELECT 1'",
+        )
+        .expect("create post-migration user function and procedure");
+
+    let mut reader = connect(&reader_pgurl(&dbname));
+    let count: i64 = reader
+        .query_one("SELECT count(*) FROM pgb_audit.audit_log", &[])
+        .expect("reader may read the authoritative audit tail")
+        .get(0);
+    assert_eq!(count, 0);
+
+    for (surface, result) in [
+        (
+            "audit INSERT",
+            reader.batch_execute(
+                "INSERT INTO pgb_audit.audit_log \
+                 (seq, prev_hash, record_hash, payload) VALUES (0, 'x', 'y', '{}')",
+            ),
+        ),
+        (
+            "recovery SELECT",
+            reader.batch_execute("SELECT * FROM pgb_audit.write_recovery"),
+        ),
+        (
+            "user-function EXECUTE",
+            reader.batch_execute("SELECT pgb_audit.reader_probe()"),
+        ),
+        (
+            "user-procedure EXECUTE",
+            reader.batch_execute("CALL pgb_audit.reader_probe_procedure()"),
+        ),
+        (
+            "temporary object CREATE",
+            reader.batch_execute("CREATE TEMP TABLE reader_escape (id integer)"),
+        ),
+        (
+            "persistent schema CREATE",
+            reader.batch_execute("CREATE SCHEMA reader_escape"),
+        ),
+    ] {
+        let err = match result {
+            Ok(()) => panic!("MCP reader unexpectedly gained {surface}"),
+            Err(err) => err,
+        };
+        assert_permission_denied(&err, surface);
+    }
+
+    eprintln!(
+        "[it] MCP reader: audit-tail SELECT allowed; audit write, recovery read, function/procedure execute, temp CREATE, and schema CREATE all denied"
     );
 }
 

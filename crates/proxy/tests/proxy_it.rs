@@ -34,6 +34,7 @@ use pgb_audit::{Decision, InMemorySink, Sink, verify_chain};
 use pgb_core::{Clock, MockClock};
 use pgb_policy::{RoleBudget, WindowBudget};
 use pgb_proxy::config::{BackendTarget, ProxyConfig, TlsConfig};
+use pgb_proxy::window::WindowMeter;
 use pgb_proxy::{Recorder, serve_connection};
 use tokio::net::TcpListener;
 
@@ -198,11 +199,14 @@ async fn spawn_proxy_with_search_path(
             role: AGENT_USER.to_string(),
             password: AGENT_PASSWORD.to_string(),
         },
+        backend_tls: None,
+        require_backend_recovery: false,
         agent_user: AGENT_USER.to_string(),
         agent_password: AGENT_PASSWORD.to_string(),
         policy_role: "analytics".to_string(),
         budget,
         statement_timeout_ms,
+        client_frame_timeout_ms: ProxyConfig::DEFAULT_CLIENT_FRAME_TIMEOUT_MS,
         search_path,
     });
 
@@ -218,6 +222,7 @@ async fn spawn_proxy_with_search_path(
     let acceptor = Arc::new(tokio_rustls::TlsAcceptor::from(
         pgb_proxy::tls::server_config(&tls_cfg).unwrap(),
     ));
+    let role_window = Arc::new(Mutex::new(WindowMeter::for_window(&cfg.budget.per_window)));
 
     let mut id = 0u64;
     tokio::spawn(async move {
@@ -230,9 +235,10 @@ async fn spawn_proxy_with_search_path(
             let cfg = cfg.clone();
             let acceptor = Some(acceptor.clone());
             let recorder = recorder.clone();
+            let role_window = role_window.clone();
             let sid = format!("it-conn-{id}");
             tokio::spawn(async move {
-                let _ = serve_connection(tcp, cfg, acceptor, recorder, sid).await;
+                let _ = serve_connection(tcp, cfg, acceptor, recorder, sid, role_window).await;
             });
         }
     });
@@ -369,7 +375,7 @@ async fn proxy_enforcement_end_to_end_against_pg18() {
     // The schema must still exist — prove the DROP never reached the backend.
     let still_there = client
         .query_one(
-            "SELECT count(*)::int FROM information_schema.schemata WHERE schema_name = 'public'",
+            "SELECT pg_catalog.count(*)::int FROM information_schema.schemata WHERE schema_name = 'public'",
             &[],
         )
         .await
@@ -404,8 +410,8 @@ async fn proxy_enforcement_end_to_end_against_pg18() {
     // NON-allowlisted function, so the read-only classifier FAIL-CLOSES on it: it
     // is blocked at the proxy floor and never reaches the backend. The read-only
     // gate is a recoverable block, so the error surfaces as the gate's
-    // `write_on_readonly` message, NOT a timeout. (The un-foolable
-    // statement_timeout backstop for a genuinely slow *allowlisted* read is
+    // `write_on_readonly` message, NOT a timeout. (The statement_timeout
+    // duration backstop for a genuinely slow *allowlisted* read is
     // exercised separately by the EXPLAIN/window IT in readgates_it.)
     let sleep = client.query("SELECT pg_sleep(5)", &[]).await;
     let serr = sleep.expect_err("pg_sleep must be blocked at the read-only gate");
@@ -591,7 +597,7 @@ async fn proxy_pins_search_path_on_every_brokered_session() {
     // whereas `SHOW search_path` is a utility statement the read-only gate blocks.
     let client = connect_client(addr, &cert_der).await;
     let observed: String = client
-        .query_one("SELECT current_setting('search_path')", &[])
+        .query_one("SELECT pg_catalog.current_setting('search_path')", &[])
         .await
         .expect("current_setting('search_path') must succeed")
         .get(0);
@@ -620,7 +626,7 @@ async fn proxy_pins_search_path_on_every_brokered_session() {
     );
     // The session survives the recoverable block and is still on the pin.
     let still_pinned: String = client
-        .query_one("SELECT current_setting('search_path')", &[])
+        .query_one("SELECT pg_catalog.current_setting('search_path')", &[])
         .await
         .expect("session survives the blocked SET")
         .get(0);
@@ -634,7 +640,7 @@ async fn proxy_pins_search_path_on_every_brokered_session() {
     // It must be re-pinned to the configured value — no agent-chosen path survives.
     let client2 = connect_client(addr, &cert_der).await;
     let after: String = client2
-        .query_one("SELECT current_setting('search_path')", &[])
+        .query_one("SELECT pg_catalog.current_setting('search_path')", &[])
         .await
         .expect("current_setting on the fresh brokered session")
         .get(0);

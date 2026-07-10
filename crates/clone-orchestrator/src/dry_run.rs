@@ -1,22 +1,23 @@
 //! The dry-run blast-radius engine (SPEC §4, §10.1, §12 baseline in-txn).
 //!
-//! [`dry_run`] is the demo core: it takes a [`Proposal`] and a measurement
+//! [`dry_run`] takes a [`Proposal`] and a measurement
 //! [`Rehearsal`] backend, runs the candidate statement **inside a transaction it
 //! always rolls back**, and folds the measured facts into a [`pgb_core::BlastRadius`]
-//! record (§10.1). Nothing is persisted — the rehearsal's only output is the
-//! record.
+//! record (§10.1). Ordinary transactional table changes are rolled back. Sequence
+//! advances, external calls, remote writes, filesystem effects, and other
+//! non-transactional behavior are not undone by PostgreSQL rollback.
 //!
-//! ## Baseline = in-txn dry-run (`clone.provider: none`, SPEC §12)
+//! ## Development baseline = in-txn dry-run (`clone.provider: none`)
 //!
 //! The baseline provider runs the rehearsal **in a `BEGIN … ROLLBACK` on a
-//! provided connection** (the founder's real DB, or a clone if one is wired in
-//! later). Per SPEC §12 this baseline **holds the write's locks for the duration
+//! provided connection**. Only Development Posture may point this baseline at its
+//! primary. It **holds the write's locks for the duration
 //! of the rehearsal** — the dry-run takes the same `RowExclusiveLock` (etc.) the
 //! apply would, and keeps them until the `ROLLBACK`. That cost is the explicit
-//! tradeoff of the no-clone baseline; the DBLab clone provider (next issue)
-//! removes it by rehearsing on an isolated clone. The orchestration here is
-//! provider-agnostic; the [`Rehearsal`] trait is the seam a clone provider
-//! implements.
+//! tradeoff of the no-clone baseline. The orchestration here is provider-agnostic;
+//! the [`Rehearsal`] trait accepts any caller-provided target. This module does
+//! not provision that target or attest its provenance, freshness, governance, or
+//! isolation from external systems.
 //!
 //! ## Refusals (fail-closed, never executed)
 //!
@@ -38,13 +39,16 @@
 //!   proceeds — see [`DryRunError::PkLess`].)
 //!
 //! The orchestration (parse → refuse → measure → assemble → rollback) is
-//! DB-free and unit-tested against a mock [`Rehearsal`]; the real PG18 backend
+//! DB-free and unit-tested against a mock [`Rehearsal`]; the PostgreSQL Adapter
 //! lives in the integration tests behind `PG_BRAKES_IT=1`.
 
 use std::collections::BTreeMap;
 
 use pgb_core::blast_radius::{Affected, ConstraintViolation, OpCounts};
-use pgb_core::{BlastRadius, Clock, InverseKind, LockHeld, LockMode, PkChecksum, TriggerFired};
+use pgb_core::{
+    BlastRadius, Clock, InverseKind, LockHeld, LockMode, PkChecksum, PkSetBuilder, PkTuple,
+    TriggerFired,
+};
 
 use crate::predicate::{
     FunctionVolatility, NotSelfDetermined, VolatileReason, Volatility, predicate_volatile_reason,
@@ -107,10 +111,9 @@ pub enum DryRunError {
     /// column + literals + immutable functions on the PK (a non-PK column, a
     /// subquery/correlated ref, or a volatile function), so its row set can be
     /// steered by other writes between approval and apply. **REFUSED before
-    /// rehearsal**, fail-closed (`NOT_REHEARSABLE`-class). This is the structural
-    /// replacement for the exact-PK-set checksum: the immutable PK pins the row
-    /// identity, so the approved `statement_text` itself cannot be re-pointed at a
-    /// chosen sensitive row.
+    /// rehearsal**, fail-closed (`NOT_REHEARSABLE`-class). This gate narrows the
+    /// accepted language; exact typed-key disclosure and apply-time reconciliation
+    /// separately bind the approved row identities.
     #[error("REFUSED: predicate is not self-determined (steerable) — {0}")]
     NotSelfDetermined(NotSelfDetermined),
 
@@ -157,6 +160,9 @@ pub struct AffectedTable {
     /// Affected-PK-set checksum (core `sha256:…`). `None` ⇒ the relation is
     /// PK-less / has no replica identity → the engine refuses.
     pub checksum: Option<PkChecksum>,
+    /// Actual typed PK tuples returned by rehearsal, sorted later by the engine
+    /// into the exact-set approval payload.
+    pub exact_keys: Vec<PkTuple>,
     /// Number of affected rows in this relation.
     pub rows: u64,
 }
@@ -165,8 +171,7 @@ pub struct AffectedTable {
 /// rehearsal txn's `pg_stat_xact_n_tup_{ins,upd,del}` deltas (SPEC §4). This
 /// captures the **FULL** effect of the forward op — target, cascades, **and every
 /// relation a fired trigger wrote to** (e.g. an audit table) — which the guarded
-/// apply reconciles its own deltas against **per op channel** (the "0 catastrophic
-/// data-loss FN by construction" mechanism). A relation the apply touches that is
+/// apply reconciles its own deltas against **per op channel**. A relation the apply touches that is
 /// absent here, with more changes of any op type than recorded here, or with an op
 /// type the prediction never had, is drift and aborts the apply. Carrying the op
 /// type (not a collapsed total) is what prevents an INSERT-of-N prediction being
@@ -210,20 +215,29 @@ pub struct Measurement {
     pub staleness_lsn_bytes: u64,
 }
 
-/// The measurement backend seam (the clone-provider seam, SPEC §12).
+/// The measurement-backend seam.
 ///
 /// An implementor runs the candidate `statement` **inside a transaction it will
 /// roll back**, captures the pre-image / `RETURNING` affected-PK set, and
-/// measures locks / WAL / triggers / duration. The baseline in-txn provider
-/// (`clone.provider: none`) implements this against a provided connection; a
-/// DBLab clone provider (next issue) implements it against an isolated clone.
+/// measures locks / WAL / triggers / duration. The Development baseline
+/// implements this against a provided connection; a deployment may bind it to a
+/// separately provisioned rehearsal target. The trait itself does not prove the
+/// target is a clone or isolate external side effects.
 ///
 /// The engine guarantees it only ever calls [`rehearse`](Rehearsal::rehearse)
 /// with a statement it has already classified as a certified, non-volatile
 /// write — but the backend is still responsible for the `BEGIN`/`ROLLBACK`
-/// bracket so that the "always rolled back, nothing persisted" property is
-/// enforced where the DB connection actually lives.
+/// bracket so transactional database changes are rolled back where the
+/// connection actually lives. Rollback is not a general side-effect sandbox.
 pub trait Rehearsal {
+    /// Catalog-bound target identity captured before rehearsal. Real served
+    /// backends return OID/attnum/type/fingerprint metadata; DB-free legacy
+    /// fixtures may return `None` but cannot mint a served grant.
+    fn certified_row_identity(&mut self, target_relation: &str) -> Option<pgb_core::RowIdentity> {
+        let _ = target_relation;
+        None
+    }
+
     /// Resolve the `pg_proc.provolatile` class of a predicate function `name`
     /// **without executing the candidate statement** (a read of `pg_proc` only).
     ///
@@ -258,7 +272,7 @@ pub trait Rehearsal {
     /// The default implementation returns `None` (proceed) — the DB-free mock
     /// backends in the unit tests model the engine orchestration, not the catalog
     /// shape; the real [`crate::conn::PgRehearsal`] overrides it and the env-gated
-    /// integration tests prove the refusal against real PG18.
+    /// integration tests cover the refusal against PostgreSQL.
     fn certify_apply_shape(
         &mut self,
         statement: &str,
@@ -285,7 +299,7 @@ pub trait Rehearsal {
     /// The default implementation returns `None` — the DB-free mock backends in the
     /// unit tests opt in explicitly when they want to exercise the gate; the real
     /// [`crate::conn::PgRehearsal`] overrides it and the env-gated integration tests
-    /// prove the refusal against real PG18.
+    /// cover the refusal against PostgreSQL.
     fn self_determined_pk_column(&mut self, target_relation: &str) -> Option<String> {
         let _ = target_relation;
         None
@@ -404,10 +418,9 @@ fn stmt_label(stmt: &sqlparser::ast::Statement) -> &'static str {
 /// 4. **Self-determined-predicate gate** (EPIC #91 PR-A) — refuse a grant-bound
 ///    write whose WHERE references anything other than the immutable single-column
 ///    PK + literals + immutable functions on it (a non-PK column, a
-///    subquery/correlated ref, a volatile fn). The immutable PK pins the row
-///    identity so the approved statement cannot be re-pointed at a chosen row —
-///    the structural replacement for the exact-PK-set checksum. `pg_index`/
-///    `pg_attribute` read only; refused *before* rehearsal.
+///    subquery/correlated ref, a volatile fn). This is an additional language
+///    restriction; the exact rehearsed key set is still disclosed and checked at
+///    apply. `pg_index`/`pg_attribute` read only; refused *before* rehearsal.
 /// 5. **Rehearse** — the backend runs the statement in a rolled-back txn and
 ///    measures the blast radius (PK set + cascades + triggers + locks + WAL +
 ///    duration + LSN/staleness).
@@ -461,9 +474,8 @@ pub fn dry_run(
     //      may reference ONLY the immutable single-column primary key + literals +
     //      immutable functions on the PK. A non-PK column, a subquery/correlated
     //      ref, or a volatile function means the approved predicate's row set could
-    //      be re-pointed at a chosen sensitive row between approval and apply — the
-    //      exact residual the dropped exact-PK-set checksum used to catch. The
-    //      immutable PK pins the row identity, so this forecloses it structurally.
+    //      be re-pointed at a chosen sensitive row between approval and apply. Exact
+    //      key-set reconciliation remains mandatory as an independent check.
     //
     //      This needs the PK column name; the backend supplies it via
     //      `self_determined_pk_column` (a `pg_index`/`pg_attribute` READ only — the
@@ -480,6 +492,8 @@ pub fn dry_run(
         }
     }
 
+    let target_identity = rehearsal.certified_row_identity(&target_relation);
+
     // (4) Rehearse in a rolled-back txn (the backend owns BEGIN/ROLLBACK).
     let measurement = rehearsal
         .rehearse(&proposal.statement, kind, &target_relation)
@@ -487,7 +501,7 @@ pub fn dry_run(
 
     // (5) PK-less guard: refuse if the target or any cascade has no primary key
     //     (no ctid fallback — §10.2).
-    assemble(proposal, kind, measurement)
+    assemble(proposal, kind, target_identity, measurement)
 }
 
 /// Fold a [`Measurement`] into the §10.1 [`BlastRadius`] record, enforcing the
@@ -495,6 +509,7 @@ pub fn dry_run(
 fn assemble(
     proposal: &Proposal,
     kind: WriteKind,
+    target_identity: Option<pgb_core::RowIdentity>,
     m: Measurement,
 ) -> Result<BlastRadius, DryRunError> {
     // Target must have a usable PK.
@@ -508,9 +523,11 @@ fn assemble(
     let mut by_table: BTreeMap<String, u64> = BTreeMap::new();
     let mut cascade_by_table: BTreeMap<String, u64> = BTreeMap::new();
     let mut pk_set_checksum: BTreeMap<String, String> = BTreeMap::new();
+    let mut exact_pk_set_by_table: BTreeMap<String, Vec<PkTuple>> = BTreeMap::new();
 
     by_table.insert(m.target.relation.clone(), m.target.rows);
     pk_set_checksum.insert(m.target.relation.clone(), target_checksum);
+    exact_pk_set_by_table.insert(m.target.relation.clone(), verified_exact_keys(&m.target)?);
 
     let mut total_rows = m.target.rows;
     for cascade in &m.cascades {
@@ -522,6 +539,7 @@ fn assemble(
             .as_prefixed();
         cascade_by_table.insert(cascade.relation.clone(), cascade.rows);
         pk_set_checksum.insert(cascade.relation.clone(), cs);
+        exact_pk_set_by_table.insert(cascade.relation.clone(), verified_exact_keys(cascade)?);
         total_rows = total_rows.saturating_add(cascade.rows);
     }
 
@@ -552,6 +570,7 @@ fn assemble(
         by_table,
         cascade_by_table,
         pk_set_checksum,
+        exact_pk_set_by_table,
         effect_by_table,
         total_rows,
     };
@@ -569,6 +588,7 @@ fn assemble(
         proposal_id: proposal.id.clone(),
         clone_lsn: m.clone_lsn,
         staleness_lsn_bytes: m.staleness_lsn_bytes,
+        target_identity,
         affected,
         triggers_fired: m.triggers_fired,
         locks: m.locks,
@@ -587,6 +607,37 @@ fn assemble(
     })
 }
 
+/// Verify the disclosed exact set is complete and hashes to the measured checksum.
+fn verified_exact_keys(table: &AffectedTable) -> Result<Vec<PkTuple>, DryRunError> {
+    let mut keys = table.exact_keys.clone();
+    keys.sort();
+    keys.dedup();
+    if keys.len() as u64 != table.rows {
+        return Err(DryRunError::Backend(format!(
+            "exact PK set for `{}` has {} unique keys but rehearsal reported {} rows",
+            table.relation,
+            keys.len(),
+            table.rows
+        )));
+    }
+    let mut builder = PkSetBuilder::for_relation(&table.relation);
+    for key in &keys {
+        builder
+            .push(key.clone())
+            .map_err(|error| DryRunError::Backend(error.to_string()))?;
+    }
+    let disclosed = builder
+        .finalize()
+        .map_err(|error| DryRunError::Backend(error.to_string()))?;
+    if table.checksum.as_ref() != Some(&disclosed) {
+        return Err(DryRunError::Backend(format!(
+            "exact PK set for `{}` does not match its rehearsal checksum",
+            table.relation
+        )));
+    }
+    Ok(keys)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,7 +646,7 @@ mod tests {
 
     /// A deterministic in-memory rehearsal backend for unit tests. It does not
     /// touch a DB; it returns a fixed [`Measurement`] so the engine's
-    /// orchestration (refusals, assembly) is tested in isolation. The real PG18
+    /// orchestration (refusals, assembly) is tested separately. The PostgreSQL
     /// backend is exercised by the env-gated integration tests.
     struct MockRehearsal {
         measurement: Measurement,
@@ -617,6 +668,12 @@ mod tests {
         b.finalize().unwrap()
     }
 
+    fn exact_keys(ids: &[i64]) -> Vec<PkTuple> {
+        ids.iter()
+            .map(|id| PkTuple::single(PkValue::Int(*id)))
+            .collect()
+    }
+
     impl MockRehearsal {
         fn with_target(rel: &str, ids: &[i64]) -> Self {
             MockRehearsal {
@@ -624,6 +681,7 @@ mod tests {
                     target: AffectedTable {
                         relation: rel.into(),
                         checksum: Some(checksum_of(rel, ids)),
+                        exact_keys: exact_keys(ids),
                         rows: ids.len() as u64,
                     },
                     cascades: vec![],
@@ -869,12 +927,21 @@ mod tests {
         backend.measurement.cascades = vec![AffectedTable {
             relation: "public.order_items".into(),
             checksum: Some(checksum_of("public.order_items", &[20, 21, 40, 41])),
+            exact_keys: exact_keys(&[20, 21, 40, 41]),
             rows: 4,
         }];
         let br = dry_run(&p, &mut backend, &clock).unwrap();
         assert_eq!(br.affected.by_table["public.orders"], 2);
         assert_eq!(br.affected.cascade_by_table["public.order_items"], 4);
         assert_eq!(br.affected.total_rows, 6);
+        assert_eq!(
+            br.affected.exact_pk_set_by_table["public.orders"],
+            exact_keys(&[2, 4])
+        );
+        assert_eq!(
+            br.affected.exact_pk_set_by_table["public.order_items"],
+            exact_keys(&[20, 21, 40, 41])
+        );
         assert!(
             br.affected
                 .pk_set_checksum
@@ -887,6 +954,20 @@ mod tests {
         assert_eq!(br.affected.effect_by_table["public.orders"].del, 2);
         assert_eq!(br.affected.effect_by_table["public.orders"].upd, 0);
         assert_eq!(br.affected.effect_by_table["public.order_items"].del, 4);
+    }
+
+    #[test]
+    fn incomplete_exact_key_disclosure_is_refused_fail_closed() {
+        let clock = MockClock::new();
+        let proposal = propose(
+            "UPDATE public.orders SET x = 1 WHERE id IN (1, 2)",
+            None,
+            &clock,
+        );
+        let mut backend = MockRehearsal::with_target("public.orders", &[1, 2]);
+        backend.measurement.target.exact_keys = exact_keys(&[1]);
+        let error = dry_run(&proposal, &mut backend, &clock).unwrap_err();
+        assert!(matches!(error, DryRunError::Backend(_)), "{error:?}");
     }
 
     #[test]

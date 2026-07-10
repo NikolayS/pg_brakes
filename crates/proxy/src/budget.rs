@@ -4,7 +4,7 @@
 //! bytes and rows of every `DataRow` streamed back from the backend and **cuts
 //! the stream off** the moment either the single-shot byte cap or the row cap
 //! from the role's `policy.yaml` budget would be exceeded. This is one of the
-//! three un-foolable backstops (with the WALL role and `statement_timeout`), so
+//! runtime backstops (with the WALL role and `statement_timeout`), so
 //! it is fail-closed: at or past the bound, the row that would breach is *not*
 //! forwarded and the statement is terminated with an error.
 //!

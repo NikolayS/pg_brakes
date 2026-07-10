@@ -55,6 +55,9 @@ fn sample_proposal() -> Proposal {
         role: "app_writer".to_string(),
         session_id: "sess-abc".to_string(),
         dry_run_lsn: "3A/7F00C8".to_string(),
+        target_pk_set_checksum: "sha256:test-exact-set".to_string(),
+        target_catalog_identity: None,
+        exact_pk_set: vec![pgb_core::PkTuple::single(pgb_core::PkValue::Int(42))],
         cap: pgb_core::WriteCap::new(8, 4096),
     }
 }
@@ -256,7 +259,8 @@ fn t_grant_expiry_rejected_through_flow() {
 // Acceptance proof 3: agent-self-approve → REJECT
 // ----------------------------------------------------------------------------
 
-/// T-self-auth — the agent/DB-operator principal cannot sign its own grant.
+/// T-self-auth — a claimed approver label equal to the stored requester label is
+/// rejected. This tests binding logic, not authenticated external identity.
 #[test]
 fn agent_self_approve_is_rejected() {
     let (sk, vk) = keypair();

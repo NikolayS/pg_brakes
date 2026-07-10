@@ -8,21 +8,23 @@
 //! PG_BRAKES_IT=1 cargo test -p pgb-proxy --test audit_meta_it -- --nocapture
 //! ```
 //!
-//! It proves, against a live `_meta` table created from
+//! It exercises, against a live `_meta` table created from
 //! `crates/audit/sql/10_audit_meta.sql`:
 //!   1. the proxy `Recorder` — injected with the SAME shared sink the
 //!      [`AuditBoot`] wraps — records a real **REJECT** onto the **persistent**
 //!      `_meta` chain (one genesis), which then `verify_chain`s;
-//!   2. the [`AuditBoot`] anchors that canonical chain (to a DURABLE file-backed
-//!      WORM) and the anchored head **matches** the chain head; `verify_then_anchor`
-//!      passes;
+//!   2. [`AuditBoot`] writes the canonical head to a persistent local Development
+//!      Anchor, and `verify_then_anchor` observes a match while that file is
+//!      retained;
 //!   3. **the real cross-restart hole**: boot1 writes honest records + anchors to a
-//!      DURABLE WORM file; the `_meta` rows are then offline-rewritten into a
-//!      consistent forged chain; a **fresh boot2** over the SAME durable WORM file
+//!      persistent local Development Anchor file; the `_meta` rows are then
+//!      offline-rewritten into a consistent forged chain; a fresh boot2 over the
+//!      same retained local file
 //!      calling the ACTUAL [`AuditBoot::verify_then_anchor`] (verify-BEFORE-anchor)
 //!      **REFUSES to start** (`BootError::AnchorHeadMismatch`) — not a test-local
 //!      mirror, the real boot path;
-//!   4. a positive control: an **untampered** restart over the same durable WORM
+//!   4. a positive control: an untampered restart over the same retained local
+//!      anchor
 //!      verifies and proceeds;
 //!   5. the writer DSN is the audit-writer role (never the audited agent).
 //!
@@ -42,8 +44,8 @@ use pgb_core::{Clock, MockClock};
 use pgb_proxy::Recorder;
 use postgres::{Client, NoTls};
 
-/// A fresh, unique durable WORM anchor file path under the temp dir (modelling
-/// the object-lock / transparency-log retention the operator cannot rewrite).
+/// A fresh, unique local Development Anchor file path under the temp dir.
+/// It is deletable/re-baselinable and does not model retention enforcement.
 fn fresh_anchor_path(tag: &str) -> std::path::PathBuf {
     let p = std::env::temp_dir().join(format!(
         "pgb_proxy_s5_anchor_{tag}_{}.worm",
@@ -126,7 +128,10 @@ fn setup_fresh_db(tag: &str) -> (String, Client) {
     db_admin
         .batch_execute(&schema_sql())
         .expect("apply audit _meta schema");
-    let writer_dsn = rewrite_role(&db_url, "pgb_audit_writer", "pgb_audit_writer_dev_pw");
+    let writer_dsn = format!(
+        "{} sslmode=disable",
+        rewrite_role(&db_url, "pgb_audit_writer", "pgb_audit_writer_dev_pw")
+    );
     (writer_dsn, db_admin)
 }
 
@@ -140,7 +145,7 @@ fn store_with_key() -> LocalSecretStore {
 
 /// (1)+(2): a real proxy REJECT lands on the persistent `_meta` chain (one
 /// genesis), the chain verifies, and the real fail-closed boot sequence
-/// (`verify_then_anchor`) anchors it to a DURABLE WORM file and passes.
+/// (`verify_then_anchor`) writes it to a persistent local anchor file and passes.
 #[test]
 fn proxy_reject_persists_and_anchored_head_matches() {
     if !it_enabled() {
@@ -151,7 +156,8 @@ fn proxy_reject_persists_and_anchored_head_matches() {
     let anchor_path = fresh_anchor_path("anchor");
     let clock = MockClock::starting_at(1_700_000_000_000);
 
-    // Build the boot handle over the real `_meta` writer DSN + DURABLE WORM file.
+    // Build the boot handle over the real `_meta` writer DSN + persistent local
+    // Development Anchor file.
     let mut boot =
         AuditBoot::connect_with_anchor(&writer_dsn, &store_with_key(), 10_000, &anchor_path)
             .expect("audit _meta boot");
@@ -182,12 +188,12 @@ fn proxy_reject_persists_and_anchored_head_matches() {
     assert!(records[0].payload.statement_text.contains("DROP SCHEMA"));
     verify_chain(&records).expect("persisted chain verifies");
 
-    // The REAL fail-closed boot sequence: genesis (empty durable WORM) ⇒ anchor
+    // Boot sequence: genesis (empty local anchor) ⇒ establish baseline
     // the baseline. Passes on the honest chain.
     boot.verify_then_anchor(clock.monotonic_millis())
         .expect("verify_then_anchor passes on honest chain (genesis baseline)");
 
-    // The durable WORM file now pins the chain head.
+    // The retained local file now holds the chain head.
     let anchored = boot.worm().latest().expect("baseline anchored to file");
     assert_eq!(
         anchored.head_hash,
@@ -269,9 +275,9 @@ fn forge_meta_rows_in_table(admin: &mut Client) -> Vec<pgb_audit::AuditRecord> {
 }
 
 /// (3) THE BLOCKER FIX, proven via the REAL boot path: boot1 writes honest
-/// records and anchors to a DURABLE WORM file; the `_meta` rows are offline-
+/// records and writes a persistent local Development Anchor; the `_meta` rows are offline-
 /// rewritten into a consistent forged chain; a **fresh boot2** over the SAME
-/// durable WORM file calls the ACTUAL `AuditBoot::verify_then_anchor` (verify-
+/// retained local file calls the actual `AuditBoot::verify_then_anchor` (verify-
 /// BEFORE-anchor) and must **REFUSE TO START** with `AnchorHeadMismatch`.
 #[test]
 fn full_chain_rewrite_in_table_is_caught_at_startup() {
@@ -283,7 +289,7 @@ fn full_chain_rewrite_in_table_is_caught_at_startup() {
     let anchor_path = fresh_anchor_path("rewrite");
     let clock = MockClock::starting_at(1_700_000_000_000);
 
-    // --- boot1 (honest run): write a BLOCK + REJECT, anchor to the DURABLE WORM. ---
+    // --- boot1: write a BLOCK + REJECT, then retain the head locally. ---
     {
         let mut boot1 =
             AuditBoot::connect_with_anchor(&writer_dsn, &store_with_key(), 10_000, &anchor_path)
@@ -300,11 +306,11 @@ fn full_chain_rewrite_in_table_is_caught_at_startup() {
         recorder
             .reject("s", "COPY t FROM STDIN", "copy_rejected", None)
             .unwrap();
-        // REAL boot sequence: genesis (empty durable WORM) ⇒ verify (nothing to
+        // Boot sequence: genesis (empty local file) ⇒ verify (nothing to
         // verify against) + anchor the honest head to the file. Persisted on disk.
         boot1
             .verify_then_anchor(clock.monotonic_millis())
-            .expect("boot1 anchors honest head to the durable WORM");
+            .expect("boot1 writes honest head to the local Development Anchor");
         // boot1 process "exits" here — the durable anchor file remains.
     }
     let honest_head = anchor_head_in_file(&anchor_path);
@@ -317,13 +323,13 @@ fn full_chain_rewrite_in_table_is_caught_at_startup() {
         "rewrite changed the head"
     );
 
-    // --- boot2 (the REAL process restart over the SAME durable WORM file). ---
+    // --- boot2: process restart over the same retained local anchor file. ---
     // It calls the ACTUAL AuditBoot::verify_then_anchor — NOT a test-local mirror.
     // verify-BEFORE-anchor must catch the forged head against the prior durable
     // anchor and REFUSE to start.
     let mut boot2 =
         AuditBoot::connect_with_anchor(&writer_dsn, &store_with_key(), 10_000, &anchor_path)
-            .expect("reconnect boot2 over same durable WORM");
+            .expect("reconnect boot2 over same local Development Anchor");
     let rewritten = boot2.load_chain().unwrap();
     verify_chain(&rewritten).expect("rewritten chain is internally consistent (S1 blind)");
 
@@ -351,7 +357,7 @@ fn full_chain_rewrite_in_table_is_caught_at_startup() {
     let _ = std::fs::remove_file(&anchor_path);
 }
 
-/// (4) Positive control: an **untampered** restart over the same durable WORM
+/// (4) Positive control: an untampered restart over the same retained local anchor
 /// file verifies and the real boot sequence proceeds (anchors forward).
 #[test]
 fn untampered_restart_over_durable_anchor_starts() {
@@ -363,7 +369,7 @@ fn untampered_restart_over_durable_anchor_starts() {
     let anchor_path = fresh_anchor_path("clean_restart");
     let clock = MockClock::starting_at(1_700_000_000_000);
 
-    // boot1: write honest records, anchor to the durable WORM.
+    // boot1: write honest records and retain the head in the local anchor.
     {
         let mut boot1 =
             AuditBoot::connect_with_anchor(&writer_dsn, &store_with_key(), 10_000, &anchor_path)
@@ -382,7 +388,7 @@ fn untampered_restart_over_durable_anchor_starts() {
             .expect("boot1 anchors honest head");
     }
 
-    // boot2: fresh process over the SAME durable WORM + the UNtampered `_meta`
+    // boot2: fresh process over the same retained local file + untampered `_meta`
     // chain. The real boot sequence must verify cleanly and proceed.
     let mut boot2 =
         AuditBoot::connect_with_anchor(&writer_dsn, &store_with_key(), 10_000, &anchor_path)
@@ -390,15 +396,17 @@ fn untampered_restart_over_durable_anchor_starts() {
     boot2
         .verify_then_anchor(clock.monotonic_millis())
         .expect("untampered restart over the durable anchor verifies and starts");
-    eprintln!("[it] untampered restart over durable WORM verified and started (positive control)");
+    eprintln!(
+        "[it] untampered restart over local Development Anchor verified and started (positive control)"
+    );
     let _ = std::fs::remove_file(&anchor_path);
 }
 
-/// Read the latest anchored head hash out of a durable WORM file (the head a
+/// Read the latest retained head hash out of a local Development Anchor file (the head a
 /// prior boot pinned, persisted across the restart).
 fn anchor_head_in_file(path: &std::path::Path) -> String {
     pgb_audit::WormAnchor::open_file(path)
-        .expect("open durable WORM")
+        .expect("open local Development Anchor")
         .latest()
         .expect("a prior boot anchored a head")
         .head_hash

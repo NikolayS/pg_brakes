@@ -1,11 +1,12 @@
 //! Clone-orchestrator for pg_brakes — the **dry-run blast-radius engine**
 //! (SPEC §4, §10.1, §12).
 //!
-//! Rehearses a proposed write (on a DBLab clone if present, else in a
-//! rolled-back txn — the baseline `clone.provider: none`, §12), measures the
-//! blast radius into the §10.1 [`pgb_core::BlastRadius`] record, and guards apply
-//! with a PK-set checksum so row-identity drift is caught even when the row
-//! *count* is unchanged (SPEC §4, §10.2).
+//! Rehearses a proposed write through a caller-supplied [`Rehearsal`] Adapter,
+//! records a [`pgb_core::BlastRadius`], and guards apply with an exact typed-key
+//! checksum so row-identity drift is caught even when row count is unchanged.
+//! The served Experimental Write path additionally requires the catalog-backed
+//! Exact-key Certified Write Envelope; these lower-level engines alone do not
+//! certify broad PostgreSQL behavior.
 //!
 //! # The flow
 //!
@@ -13,10 +14,11 @@
 //!    measured against the injected [`pgb_core::Clock`], §10.4).
 //! 2. [`dry_run`] the proposal against a [`Rehearsal`] backend: it refuses
 //!    volatile/non-deterministic predicates and PK-less targets **before
-//!    executing**, otherwise runs the statement in a `BEGIN … ROLLBACK` txn,
-//!    measures (affected-PK set + cascades + triggers + locks + WAL + duration +
-//!    LSN/staleness), and folds the facts into a [`pgb_core::BlastRadius`] — then
-//!    rolls back so **nothing is persisted**.
+//!    executing**, otherwise runs the statement in a `BEGIN … ROLLBACK` txn and
+//!    measures the affected-key set and runtime facts. Rollback undoes ordinary
+//!    transactional table changes; it does not undo sequence, remote, external,
+//!    filesystem, or other non-transactional effects. Primary rehearsal is
+//!    Development-only.
 //!
 //! # Refusals (fail-closed)
 //!
@@ -33,23 +35,19 @@
 //!
 //! # Guarded apply (S3, [`apply`])
 //!
-//! [`guarded_apply`] is the **reversible half of the moat**: once a proposal has
-//! passed the dry-run, it applies the write on the primary under the §4 guards —
+//! Once a proposal has passed the served envelope and rehearsal,
+//! [`guarded_apply`] applies it under transaction guards —
 //! PITR fence (when enabled; else the typed-inverse is the undo, §1) → `BEGIN` +
 //! `statement_timeout ≈ 3× dry-run` → [`pgb_core::ApplyBarrier`] seam → apply with
-//! `RETURNING` (capturing the target + cascade pre-images + the actual written-PK
-//! set) → **full-blast-radius apply-time PK-set re-check** (the target AND every
-//! cascade relation, 0-tolerance drift abort) → **symmetric `pg_stat_xact_*`
-//! full-effect reconciliation** (abort on ANY write to a relation outside the
-//! dry-run's measured footprint, or ANY relation changing MORE than predicted —
-//! this catches a post-snapshot trigger that `DELETE`s an out-of-predicate row or
-//! wipes a separate table, and unguarded cascade drift, both invisible to
-//! `RETURNING`) → **`RETURNING` written-set check** (same-relation identity drift)
-//! → **full reversible pre-image capture** (target + cascades; abort if any change
-//! cannot be captured as a reversible pre-image) → `COMMIT`, returning the captured
-//! **typed-inverse** for the revert (#37). This is the "0 catastrophic data-loss FN
-//! by construction" mechanism: a drifted/irreversible write can no longer commit.
-//! Anything outside the closed certified action set is refused and never applied.
+//! `RETURNING` (capturing full target-row pre-images + the actual written-key
+//! set) → **exact target-key reconciliation** against the complete typed set bound
+//! by the signed checksum → **symmetric `pg_stat_xact_*`
+//! full-effect reconciliation** → full-row target pre-image capture → durable recovery
+//! precommit → `COMMIT`, returning the captured **typed-inverse** for the revert.
+//! The v0.1 served envelope refuses triggers, cascades, rules, RLS, partitions,
+//! foreign tables, generated/identity columns, secondary indexes, and the other
+//! shapes listed in `capabilities.json`. Broader low-level test seams are not a
+//! supported-write claim.
 //! [`guard_decision`] below is the low-level drift-decision primitive the engine's
 //! PK-set check builds on.
 
@@ -58,8 +56,8 @@
 
 pub mod apply;
 pub mod apply_grant;
-/// Real-PG18 connection seams (`PgRehearsal` / `PgApplyConn` / `PgRevertConn`),
-/// the single shared impl of the engine traits against PostgreSQL 18. Behind the
+/// PostgreSQL connection Adapters (`PgRehearsal` / `PgApplyConn` / `PgRevertConn`).
+/// Behind the
 /// `pg` feature so the DB-free build never links a Postgres client.
 #[cfg(feature = "pg")]
 pub mod conn;
@@ -68,14 +66,17 @@ pub mod predicate;
 pub mod proposal;
 pub mod provider;
 pub mod revert;
+#[cfg(any(feature = "pg", test))]
+mod write_envelope;
 
 pub use apply::{
     AppliedWrite, ApplyConn, ApplyError, CapturedRow, ForwardResult, MIN_STATEMENT_TIMEOUT_MS,
-    PitrConfig, RecoveryFence, RelationChange, STATEMENT_TIMEOUT_MULTIPLIER, guarded_apply,
-    statement_timeout_ms,
+    NoopRecoveryJournal, PitrConfig, RecoveryFence, RecoveryJournal, RelationChange,
+    STATEMENT_TIMEOUT_MULTIPLIER, guarded_apply, guarded_apply_with_recovery, statement_timeout_ms,
 };
 pub use apply_grant::{
     BridgedApplyConfig, GrantedApplyError, LiveRequest, guarded_apply_with_grant,
+    guarded_apply_with_grant_and_recovery,
 };
 #[cfg(feature = "pg")]
 pub use conn::{PgApplyConn, PgRehearsal, PgRevertConn};

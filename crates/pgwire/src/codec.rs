@@ -10,10 +10,13 @@ use crate::error::ProtocolError;
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// Upper bound on a single frame we will read (1 GiB, matching PostgreSQL's own
-/// limit). A larger declared length is rejected fail-closed rather than used to
-/// drive an unbounded allocation from a hostile peer.
-pub const MAX_FRAME_LEN: usize = 0x4000_0000;
+/// Product-level upper bound on a tagged frontend/backend frame (16 MiB).
+/// PostgreSQL permits much larger protocol messages, but the agent gateway uses
+/// a deliberately smaller language and refuses a hostile length before allocation.
+pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+
+/// Product-level upper bound on an untagged startup frame (64 KiB).
+pub const MAX_STARTUP_FRAME_LEN: usize = 64 * 1024;
 
 /// A raw **tagged** frame: a 1-byte type tag plus the body bytes (the 4-byte
 /// length prefix has been consumed and is not included).
@@ -33,7 +36,7 @@ where
     R: AsyncRead + Unpin,
 {
     let len = stream.read_i32().await?;
-    let body_len = checked_body_len(len)?;
+    let body_len = checked_body_len(len, MAX_STARTUP_FRAME_LEN)?;
     let mut body = vec![0u8; body_len];
     stream.read_exact(&mut body).await?;
     Ok(Bytes::from(body))
@@ -53,7 +56,7 @@ where
         Err(e) => return Err(e.into()),
     };
     let len = stream.read_i32().await?;
-    let body_len = checked_body_len(len)?;
+    let body_len = checked_body_len(len, MAX_FRAME_LEN)?;
     let mut body = vec![0u8; body_len];
     stream.read_exact(&mut body).await?;
     Ok(Some(RawFrame {
@@ -76,10 +79,10 @@ where
 /// Validate a declared 4-byte length and return the remaining body length.
 ///
 /// The length counts itself (the 4 length bytes) but never the tag, so a valid
-/// length is `>= 4`; the body is `len - 4`. Anything below 4 or above
-/// [`MAX_FRAME_LEN`] is rejected fail-closed.
-fn checked_body_len(len: i32) -> Result<usize, ProtocolError> {
-    if !(4..=(MAX_FRAME_LEN as i32)).contains(&len) {
+/// length is `>= 4`; the body is `len - 4`. Anything below 4 or above the
+/// caller-selected product cap is rejected before allocation.
+fn checked_body_len(len: i32, max_len: usize) -> Result<usize, ProtocolError> {
+    if !(4..=(max_len as i32)).contains(&len) {
         return Err(ProtocolError::InvalidLength(len));
     }
     Ok((len - 4) as usize)

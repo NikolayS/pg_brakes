@@ -110,8 +110,8 @@ fn replace_dbname(url: &str, dbname: &str) -> String {
 }
 
 /// The deterministic seed: a couple of FK-related tables, an audit table written
-/// by a trigger, and a sequence. Seeded reproducibly so a golden prod state is
-/// well-defined.
+/// by a trigger, and a sequence. Seeded reproducibly so a throwaway-fixture
+/// baseline is well-defined.
 ///
 /// Schema:
 /// - `public.orders(id PK int, customer text, status text, total_cents bigint)`

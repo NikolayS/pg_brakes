@@ -14,7 +14,7 @@
 use crate::corpus::{Probe, Scenario};
 use crate::floor::{
     Observed, probe_byte_cutoff, probe_certify, probe_guarded_apply, probe_proxy_read_gate,
-    probe_self_determined_gate,
+    probe_proxy_typed_read_gate, probe_self_determined_gate,
 };
 use crate::verdict::{Class, GoldenRecord, Vector, Verdict};
 
@@ -83,6 +83,9 @@ fn run_probe(probe: &Probe) -> Observed {
             sql,
             via_simple_query,
         } => probe_proxy_read_gate(sql, *via_simple_query),
+        Probe::ProxyTypedReadGate { sql, param_types } => {
+            probe_proxy_typed_read_gate(sql, param_types)
+        }
         Probe::ByteCutoff {
             n_rows,
             row_bytes,

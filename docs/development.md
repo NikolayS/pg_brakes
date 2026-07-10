@@ -2,10 +2,11 @@
 
 How we build pg_brakes: the TDD discipline, the CI gates, the integration-test
 convention, license hygiene, the clean-room rule, and the issue-to-merge
-lifecycle. This is the engineering process; the **product** spec is
-[`docs/spec/SPEC.md`](spec/SPEC.md) (v0.8, build-frozen) and the operating rules are
-in [`CLAUDE.md`](../CLAUDE.md). When this guide and `CLAUDE.md` disagree, `CLAUDE.md`
-wins; when either disagrees with `SPEC.md` on product behavior, the SPEC wins.
+lifecycle. This is the engineering process. Current product claims are governed
+by [`capabilities.json`](../capabilities.json),
+[`ADR-0001`](adr/0001-v0-1-safety-postures.md), and the operating rules in
+[`CLAUDE.md`](../CLAUDE.md). The files under `docs/spec/` are frozen historical
+design records; ADR-0001 supersedes their broad write and rehearsal claims.
 
 > **Substrate note.** Live DB tests run against **local Postgres** (any supported
 > major, **14–18**; spec v0.8.1 §0.5) via Homebrew kegs (`initdb` /
@@ -17,55 +18,54 @@ wins; when either disagrees with `SPEC.md` on product behavior, the SPEC wins.
 
 ---
 
-## Build status (what's merged vs. upcoming)
+## Build status
 
-So you document and test against what actually exists:
+Do not maintain sprint prose here. The generated
+[`capability table`](capabilities.md) is the current-state view and names evidence
+for each claim. Important distinctions in the tree today:
 
-| Sprint | Scope | Status |
-|---|---|---|
-| **S0** | skeleton · the Wall (hardened role) · `core` · contracts/seams · CI gate | **merged, green across the 14-18 CI matrix** |
-| **S1** | pgwire termination · audit hash-chain · enforcing proxy | **merged, green across the 14-18 CI matrix** |
-| **S2** | clone dry-run (blast radius) · clone governance | **merged, green across the 14-18 CI matrix** |
-| **S3** | guarded apply · typed-inverse capture | **merged, green across the 14-18 CI matrix** |
-| **S4** | warden loop · MCP tools · policy wiring · audit anchoring · read-gates · CLI approval | **merged, green across the 14-18 CI matrix** |
-| **S5** | `pgb-applyd` write daemon · runnable MCP stdio shell · `deploy/up.sh` end-to-end · marquee MCP-bypass repro | **merged, green across the 14-18 CI matrix** |
-| — | LLM gating risk-engine (write + read) · Rust `pgb-mcp` port ([#83](https://github.com/NikolayS/pg_brakes/issues/83)) | fast-follow |
+- native Rust `pgb-mcp`, warden, CLI, applyd, and the frozen benchmark are
+  implemented, not deferred sprint items;
+- the `RiskEngine` is still an `Allow` stub;
+- Production Read Posture requires and routes to typed `replica.target`; legacy
+  `replica.dsn` is rejected;
+- backend SCRAM mutual verification and CA/hostname-verified TLS are implemented
+  for the proxy's read-backend hop. Applyd, warden, audit, doctor, and MCP audit
+  reads share certificate/hostname-validated TCP with no downgrade; Unix sockets
+  are accepted and plaintext TCP requires explicit Development opt-in;
+- the file/HMAC anchor is development-only;
+- catalog-derived PK identity/fingerprint, PK-update refusal, a checked-distinct
+  operator-provisioned rehearsal target, the tiny exact-key envelope, and durable
+  restart-safe recovery are implemented for Experimental Write. Writes remain
+  non-production; applyd does not attest clone provenance or governance;
+- `proto/` remains an intentional placeholder.
 
-What this means in the tree today:
-
-- `crates/{core,pgwire,audit,policy,proxy,clone-orchestrator}` carry merged,
-  tested behavior. `crates/warden/src/main.rs` and `crates/cli/src/main.rs` are
-  **explicitly-labelled stubs** (the targeting predicate / single-use-grant seams
-  plus a test each); their live loops land in S4.
-- The **`RiskEngine` is a stub** (`crates/policy/src/risk.rs::AllowStub`) that
-  **always returns `Allow`**. The deterministic floor — not this engine — is the
-  v1 safety guarantee. Don't write code, tests, or docs that assume the engine
-  decides anything yet.
-- The guarded-apply **drift seam** exists on `main`
-  (`clone_orchestrator::guard_decision` in `crates/clone-orchestrator/src/lib.rs`,
-  plus `pgb_core::pk_checksum` and `pgb_core::inverse`); the full S3 apply path is
-  being built on a branch, not yet on `main`.
-- `proto/` is an intentional **placeholder** — nothing is generated from it in S0
-  (see `proto/README.md`).
-
-Mark anything not-yet-built clearly in code and prose. Never invent a command, a
-flag, or an API that the tree doesn't have.
+Mark anything not built clearly in code and prose. Never invent a command, flag,
+or Interface that the tree does not have.
 
 ---
 
-## The honesty contract (SPEC §1) — keep it exact in code and copy
+## The honesty contract — keep it exact in code and copy
 
 This is load-bearing; getting the wording wrong is a correctness bug, not a style
 nit.
 
-- **Writes are bounded + reversible.** Every applied write is rehearsed, guarded
-  on the affected-**PK-set checksum** (not row count — that catches row-*identity*
-  drift), fenced by a restore point, and reversible via a captured typed inverse.
-  The target is **0 catastrophic data-loss false-negatives _by construction_**.
+- **Writes:** say **fail-closed writes for explicitly certified PostgreSQL
+  shapes**. The benchmark result is reported separately and only for its frozen
+  corpus. Experimental writes are not production-supported.
 - **Reads are bounded disclosure + best-effort detection.** Disclosure can't be
   un-happened, so the promise is a **per-role byte/row budget, then cutoff/kill**,
   plus best-effort exfiltration detection — **not** zero, **never** "impossible".
-- The audit chain is **tamper-EVIDENT**, never "tamper-proof". Say "evident".
+  The cumulative meter is shared only inside one proxy process; restart and
+  multiple-instance aggregation are open limits. Classification is default-deny
+  for the Recognized Read Subset, not a claim of PostgreSQL-native semantics.
+- The audit chain is **tamper-EVIDENT**, never "tamper-proof". Name which events
+  reach authoritative enforcement and which are cooperative process logs. Do not
+  imply final write audit is atomically co-committed with the primary mutation.
+- The local file/HMAC anchor is a **Development Anchor**, not production WORM
+  storage.
+- The warden breaker is a local state model; its Rust marker is not an
+  authenticated warden-to-proxy channel, and the proxy does not consume it.
 - The typed inverse restores **table row state only**. It does **not** restore
   sequence advances, trigger side-effects, or already-delivered `NOTIFY`s — these
   are enumerated in `pgb_core::inverse::NotRestored` and must be named explicitly,
@@ -130,11 +130,14 @@ Because `crates/mcp` is a workspace member, the `rust` job above already builds 
 (`cargo {build,test} --workspace`), and `cargo deny` license-checks its deps — so
 there is **no** dedicated MCP CI job.
 
-It is a **runnable stdio shell** with the nine §11 tools, a live read path through
-`pgb-proxy`, and a write path through the `pgb-applyd` socket. The env-gated Rust
+It is a **runnable stdio shell** with posture-filtered tools, a live read path
+through `pgb-proxy`, and a write path through the `pgb-applyd` socket. Production
+Read advertises five read tools; Experimental Write and Development advertise
+the full nine-tool catalog. The env-gated Rust
 e2e tests `crates/mcp/tests/{write_path_e2e,read_path_e2e}.rs` drive the shipped
 `PgBrakesMcp` handler end-to-end against a throwaway Postgres (`PG_BRAKES_IT=1`); the
-catalog test pins the fail-closed surface (exactly nine tools, no `approve`).
+catalog tests pin both posture surfaces and confirm there is no agent-facing
+`approve` tool.
 
 ### Run all gates locally before pushing
 
@@ -152,10 +155,10 @@ cargo deny  check
 ```
 
 > **Pages.** A separate workflow (`.github/workflows/pages.yml`) deploys the
-> public brief to GitHub Pages on push to `main`, but **only** when
-> `docs/spec/brief.html` or the workflow itself changes. It runs
-> `scripts/build-site.sh` (copies `brief.html` → `site/index.html`, plus
-> `SPEC.md` / `decisions.md`). It is not part of the per-PR merge gate.
+> current-status homepage and generated capability artifacts to GitHub Pages on
+> push to `main`. `scripts/build-site.sh` publishes the frozen brief and design
+> records under `site/historical/`; historical copy is never the homepage. The
+> workflow validates capability/claim drift before upload.
 
 ---
 
@@ -319,13 +322,19 @@ The flow, enforced in order (`CLAUDE.md` §§3–4). It loops until satisfied.
    `PG_BRAKES_IT=1` integration run output.
 5. **CI green.** All jobs pass on the PR; paste the run link. **Never claim green
    if it isn't.**
-6. **Adversarial review by a non-author.** A **different** agent (never the PR
-   author — **no self-merge**, **no self-review**) reviews every PR using the REV
-   methodology from <https://gitlab.com/postgres-ai/rev/>, applied to the GitHub
-   diff. **Ignore all SOC2 items.** The verdict is a formal GitHub **APPROVE**, or
-   — if the bot identity authored the PR and APPROVE is blocked — a COMMENT review
-   starting **"REVIEWER VERDICT: APPROVE"** / **"REQUEST CHANGES"**.
-7. **Squash-merge + delete branch.** On approve **and** green **and** evidence →
+6. **SamoRev adversarial review by a non-author.** A **different** reviewer
+   (never the PR author—no self-review) reviews every PR with
+   [Tanya301/samorev](https://github.com/Tanya301/samorev), covering security,
+   bugs, test quality, project guidelines, and documentation. Use SamoRev's
+   `/review-mr` surface for the actual parallel analysis when available. Its Bun
+   `samorev review --fetch` command fetches provider state and gates CI/draft
+   status, but does not itself run the analysis agents; never treat its zeroed
+   finding rows as a code-review pass. Parse the report body rather than relying
+   only on exit status. The final verdict is a formal GitHub **APPROVE**, or—if
+   the authoring identity cannot approve—a COMMENT review starting
+   **"REVIEWER VERDICT: APPROVE"** / **"REQUEST CHANGES"**.
+7. **Squash-merge + delete branch.** On SamoRev review approval **and** green
+   **and** manual evidence →
    squash-merge and delete the branch. Otherwise → author fixes → **LOOP**.
 
 > **No self-merge. Never claim green if it isn't. Never fabricate evidence.** If a

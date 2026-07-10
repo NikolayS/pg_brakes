@@ -16,12 +16,13 @@
 -- at the DB level (this file no longer revokes them globally). The agent's containment
 -- then rests on its AGENT-SPECIFIC controls (member-of-nothing, NOSUPERUSER/NOINHERIT, no
 -- write grant, default-deny on data) PLUS two orthogonal layers, split by path:
---   • THROUGH THE PROXY (the realistic agent path): the M2a fail-closed read classifier
+--   • THROUGH THE PROXY (the realistic agent path): the default-deny Recognized Read Subset
 --     (crates/pgwire, #114/#115) Blocks the whole PUBLIC-default write class — SELECT
 --     lo_create()/lowrite()/any non-allowlisted or qualified fn, a custom operator, a
---     qualified/CONVERT/TypedString cast, or a FOR-lock all classify NotRead; CREATE
---     TEMP/CREATE TABLE public.x are DDL (NotRead). This is the un-foolable gate that
---     makes dropping the global PUBLIC revoke SAFE for the through-proxy path.
+--     qualified/CONVERT/type-literal cast, a user-created Parse parameter OID, or a
+--     FOR-lock are denied; CREATE TEMP/CREATE TABLE public.x are DDL (NotRead). This
+--     syntactic gate is paired with explicit grants, a current green doctor catalog
+--     assessment, schema-change controls, and the proxy-only origin requirement.
 --   • DIRECT-TO-DB (agent bypassing the proxy): the §3 Layer-0 NETWORK BOUNDARY (pg_hba
 --     lets the agent connect ONLY from the proxy host) — now LOAD-BEARING for the
 --     DB-level residuals in this default.
@@ -124,6 +125,10 @@ ALTER ROLE pgb_agent
 -- (see the "search_path invariant" rows): the agent CAN mutate its path (documented PG
 -- behavior), yet STILL cannot read non-whitelisted data or write after maximal mutation.
 ALTER ROLE pgb_agent SET search_path = pg_catalog, "public";
+-- A promoted standby can become writable between two proxy frames. Keep every
+-- brokered session read-only even across that race; the proxy also re-attests
+-- pg_is_in_recovery before every executable pipeline and disconnects on loss.
+ALTER ROLE pgb_agent SET default_transaction_read_only = on;
 
 -- -------------------------------------------------------------------------------------
 -- 0b. The CONSTRAINED APPLY role `pgb_applier` (S5 #77 — least-privilege write path).
@@ -336,7 +341,7 @@ GRANT USAGE ON SCHEMA public TO pgb_agent;
 --    at the DB level (the agent-only revoke above only covers functions present at apply
 --    time; there is no agent-scoped ALTER DEFAULT PRIVILEGES form, that targets a grantee
 --    not the agent). THROUGH THE PROXY (the realistic path) such a call is Blocked by the
---    M2a fail-closed read classifier (#114/#115): `SELECT some_fn()` is Read only if EVERY
+--    default-deny Recognized Read Subset (#114/#115): `SELECT some_fn()` is Read only if EVERY
 --    referenced function is on the read-safe allowlist, so a user/qualified/write function
 --    classifies NotRead → Blocked at the proxy floor. DIRECT-TO-DB it is gated by the §3
 --    network boundary (agent may connect only from the proxy host — now load-bearing). The
@@ -371,7 +376,7 @@ REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM pgb_agent;
 --    HONEST RESIDUAL (shared BYO DB): with this agent-only default the agent CAN still
 --    CREATE TEMP TABLE *and* CREATE a large object (lo_create/lowrite/...) at the DB level —
 --    write surfaces the global PUBLIC revoke used to close. Both are now gated NOT by a DB
---    revoke but, split by path: THROUGH THE PROXY by the M2a fail-closed read classifier
+--    revoke but, split by path: THROUGH THE PROXY by the default-deny Recognized Read Subset
 --    (#114/#115) — `SELECT lo_create()`/`lowrite()`/any non-allowlisted fn classifies
 --    NotRead → Blocked at the proxy floor, and `CREATE TEMP TABLE` is DDL (NotRead too);
 --    DIRECT-TO-DB by the §3 network boundary (the agent can only reach the DB from the proxy

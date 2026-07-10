@@ -19,11 +19,11 @@
 use std::io;
 use std::sync::Arc;
 
-use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
 
-use crate::config::TlsConfig;
+use crate::config::{BackendTlsConfig, TlsConfig};
 
 /// Build a `rustls` server config from the configured cert + key PEM files.
 ///
@@ -38,6 +38,30 @@ pub fn server_config(cfg: &TlsConfig) -> io::Result<Arc<ServerConfig>> {
         .map_err(|e| {
             io::Error::new(io::ErrorKind::InvalidData, format!("bad TLS material: {e}"))
         })?;
+    Ok(Arc::new(config))
+}
+
+/// Build the certificate-verifying client configuration for the PostgreSQL
+/// backend hop.
+///
+/// Only operator-supplied CA roots are trusted. An unreadable or empty bundle is
+/// a startup/connection error, and callers never retry in plaintext.
+pub fn backend_client_config(cfg: &BackendTlsConfig) -> io::Result<Arc<ClientConfig>> {
+    let certs = load_certs(&cfg.ca_pem)?;
+    let mut roots = RootCertStore::empty();
+    let (accepted, rejected) = roots.add_parsable_certificates(certs);
+    if accepted == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "no usable CA certificates found in {} ({rejected} rejected)",
+                cfg.ca_pem.display()
+            ),
+        ));
+    }
+    let config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     Ok(Arc::new(config))
 }
 

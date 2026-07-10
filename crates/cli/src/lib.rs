@@ -18,9 +18,10 @@
 //!   gate (`approve` is approver-only and forbids self-approval).
 //! - [`refuse`] — the structural/irreversible default-deny gate (reuses
 //!   `pgb_core::certify`).
-//! - [`webhook`] — the one generic webhook POST of the request payload.
+//! - [`webhook`] — an optional local-relay notification Adapter; live applyd uses
+//!   the owner-only pull/inspect flow instead of claiming authenticated delivery.
 //! - [`flow`] — the [`ApprovalFlow`] that wires request → approve → verify-at-apply
-//!   and **audits every step** (`pgb_audit`).
+//!   and appends covered lifecycle records to its configured `pgb_audit` sink.
 //!
 //! The deterministic floor — not this flow — remains the safety guarantee; the
 //! grant only ever *raises a parameter bound* for an already-reversible write

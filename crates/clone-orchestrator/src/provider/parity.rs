@@ -11,7 +11,7 @@
 //! rows from prod against the same set captured from the clone and reports any
 //! drift ([`ParityReport`]). The capture itself (querying `pg_policies` /
 //! `information_schema.column_privileges`) lives in the env-gated integration
-//! test against real PG18; this comparator is DB-free and unit-testable, and is
+//! test against PostgreSQL; this comparator is DB-free and unit-testable, and is
 //! what the integration test calls to assert parity holds (and to prove it would
 //! catch a divergence).
 

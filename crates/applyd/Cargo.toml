@@ -33,8 +33,9 @@ pgb-clone-orchestrator = { path = "../clone-orchestrator", features = ["pg"] }
 # `pg` feature wires the shared `_meta` audit chain (AuditBoot) the proxy uses.
 pgb-cli = { path = "../cli" }
 # The shared, hash-chained `_meta` audit sink + the AuditBoot wiring (mirrors the
-# proxy: connect_with_anchor, the durable WORM, verify_then_anchor).
+# proxy: connect_with_anchor, the local Development Anchor, verify_then_anchor).
 pgb-audit = { path = "../audit", features = ["pg"] }
+pgb-pg-client = { path = "../pg-client" }
 # The §14.3 grant takes the approver's Ed25519 VerifyingKey; the parsing of the
 # pubkey/seed material into a key happens here. Same v2 (BSD-3-Clause) the rest
 # of the workspace pins.
@@ -50,6 +51,8 @@ sqlparser = { version = "0.62", features = ["visitor"] }
 postgres = "0.19"
 # Hex decode for the approver pubkey material (PGB_APPROVER_PUBKEY).
 hex = "0.4"
+# Integrity digest for persisted typed-inverse recovery material.
+sha2 = "0.10"
 
 [dev-dependencies]
 # DB setup/teardown for the env-gated (PG_BRAKES_IT=1) IT, plus the in-memory

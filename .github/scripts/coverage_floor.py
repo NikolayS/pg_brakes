@@ -102,6 +102,10 @@ FLOORS = {
     "crates/warden/": ("pgb-warden", 85.0),
     "crates/audit/": ("pgb-audit", 80.0),
     "crates/applyd/": ("pgb-applyd", 54.0),
+    # The shared transport's certificate/hostname/no-downgrade branches are
+    # exercised by the env-gated real-PG TLS IT; DB-free coverage still pins its
+    # DSN classification and production plaintext guard.
+    "crates/pg-client/": ("pgb-pg-client", 30.0),
 }
 
 

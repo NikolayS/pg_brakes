@@ -1,6 +1,11 @@
 <!-- SamoSpec-format spec (emulated). Tool: https://github.com/NikolayS/samospec -->
 # pg_brakes — SPEC
 
+> **Historical frozen specification.** Preserved without rewriting its original
+> claims or sprint state. Current posture and public guarantees are governed by
+> [`ADR-0001`](../adr/0001-v0-1-safety-postures.md) and the generated
+> [`capability table`](../capabilities.md).
+
 ## 9. Version header
 - **Project:** `pg_brakes` (working title; brand TBD — see name-brainstorm memo)
 - **Spec version:** v0.8.1 (BUILD-FROZEN MVP + founder build-corrections: BYO Postgres FUX, PG 14–18,

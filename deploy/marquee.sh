@@ -28,7 +28,9 @@
 #      table is WALL_DENIED (a raw superuser would have returned it — the proof the
 #      read path is behind the proxy/WALL); explain_plan never executes a stacked
 #      write.
-#   4. EVERY decision lands on the anchored _meta chain — get_audit reads the tail.
+#   4. Covered proxy/applyd/warden enforcement events land on the development
+#      _meta chain — get_audit reads the tail. MCP-local and early lookup refusals
+#      are outside authoritative coverage.
 #
 # Usage:
 #   deploy/marquee.sh            # build + run the marquee, record the transcript

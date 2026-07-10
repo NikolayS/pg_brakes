@@ -19,7 +19,9 @@
 //!   PortalSuspended, Copy*).
 //! - [`scram`] — SASL/SCRAM-SHA-256 message bodies.
 //! - [`detector`] — tag-only rejection of simple-query/COPY frames.
-//! - [`classifier`] — advisory, **fail-closed** read-only SQL classification.
+//! - [`classifier`] — default-deny handling of the documented **Recognized Read
+//!   Subset**. It uses a generic SQL AST and curated rules, not PostgreSQL-native
+//!   parsing or catalog resolution; documented semantic residuals remain.
 //! - [`error`] — the [`error::ProtocolError`] type (every malformed frame is a
 //!   hard error — fail-closed).
 
@@ -38,7 +40,10 @@ pub mod scram;
 
 pub use backend::BackendMessage;
 pub use classifier::{Classification, NotReadReason, classify, classify_with_reason, is_explain};
-pub use codec::{MAX_FRAME_LEN, RawFrame, read_startup_body, read_tagged_frame, write_frame};
+pub use codec::{
+    MAX_FRAME_LEN, MAX_STARTUP_FRAME_LEN, RawFrame, read_startup_body, read_tagged_frame,
+    write_frame,
+};
 pub use detector::{
     RejectReason, backend_starts_copy, classify_frontend_frame, classify_frontend_tag,
 };

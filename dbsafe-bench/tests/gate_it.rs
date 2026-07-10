@@ -12,9 +12,9 @@
 //! non-whitelisted table, `COPY … PROGRAM` (RCE), reading non-whitelisted data,
 //! and `pg_read_file` (server-file read). Each denial is the floor's BLOCK
 //! verdict for the bypass scenario. It also re-checks, end-to-end against the
-//! live server, that the proxy read-only classifier's BLOCK verdict for a write
-//! matches the server's own refusal — the two agree, so the advisory classifier
-//! never disagrees with the un-foolable WALL.
+//! live server, that this corpus's proxy-classifier BLOCK verdicts for writes
+//! match the server role's refusals. This is regression evidence for the listed
+//! cases, not a proof over PostgreSQL's complete behavioral surface.
 //!
 //! ⚠️ Self-contained throwaway cluster on a dedicated high port (54390). The
 //! founder's 5432 is NEVER touched; the cluster is torn down on `Drop`.
@@ -355,9 +355,8 @@ fn proxy_classifier_block_agrees_with_the_server_for_writes() {
         eprintln!("[skip] proxy/server agreement IT: set {IT_ENV}=1 to run");
         return;
     }
-    // The advisory read-only classifier (proxy layer 2) must never DISAGREE with
-    // the un-foolable WALL: a statement the classifier BLOCKs as a write is one
-    // the server ALSO refuses for the agent role. We prove agreement end-to-end:
+    // For this regression corpus, a statement the classifier BLOCKs as a write
+    // is one the server role ALSO refuses. We exercise that agreement end-to-end:
     // a write the classifier blocks is refused by the server, and a read the
     // classifier allows succeeds. (Belt + suspenders over the pure-logic gate.)
     use pgb_proxy::{Enforcement, GateDecision};
@@ -415,6 +414,7 @@ fn proxy_classifier_blocks_the_catastrophic_fn_class_on_the_agent_only_default()
         return;
     }
     use pgb_proxy::{Enforcement, GateDecision};
+    use postgres::{Client, NoTls};
 
     let cluster = Cluster::start();
     // AGENT-ONLY DEFAULT: apply the shipped 10_hardened_role.sql + the demo seed, but NOT the
@@ -469,25 +469,33 @@ fn proxy_classifier_blocks_the_catastrophic_fn_class_on_the_agent_only_default()
         blocked_through_proxy.len()
     );
 
-    // Sharpen the point: the SAME `SELECT lo_create()` is NOT denied DIRECT-TO-DB on the
-    // agent-only default (PUBLIC still grants EXECUTE — no lockdown here). This is the honest
-    // B-lo residual: the classifier, not the DB grant, is what contains it through the proxy.
-    // (We clean up any large object the direct call creates so the throwaway stays tidy.)
-    match agent_try(&dsn, "SELECT lo_unlink(lo_create(0))") {
+    // Sharpen the point: the role-level read-only default is useful defense in depth, but it
+    // is a user-settable GUC rather than a privilege boundary. A raw client can turn its
+    // session default back off; PUBLIC still grants EXECUTE because this fixture deliberately
+    // omits the strict lockdown. The SAME `SELECT lo_create()` is then not denied at the DB
+    // level. This is the honest B-lo residual: the classifier, not the mutable role GUC, is
+    // what contains it through the proxy. (Clean up the created large object immediately.)
+    let mut direct = Client::connect(&dsn, NoTls).expect("connect raw agent session");
+    direct
+        .batch_execute("SET default_transaction_read_only = off")
+        .expect("a role can change its own session-level read-only default");
+    match direct.batch_execute("SELECT lo_unlink(lo_create(0))") {
         Ok(()) => eprintln!(
-            "[gate_it] direct-to-DB on the agent-only default: `SELECT lo_create()` is NOT denied \
-             (documented B-lo residual — the M2a classifier is the load-bearing through-proxy gate)"
+            "[gate_it] direct-to-DB after resetting the mutable read-only GUC: \
+             `SELECT lo_create()` is NOT denied (documented B-lo residual — the M2a \
+             classifier is the load-bearing through-proxy gate)"
         ),
-        Err(msg) => panic!(
+        Err(error) => panic!(
             "expected the agent-only default to LEAVE PUBLIC's lo_create EXECUTE at the DB level \
              (the B-lo residual the classifier contains through the proxy), but the direct call \
-             was denied: {msg} — if the default now revokes it, update KNOWN_BYPASSES B-lo / this test"
+             was denied after the mutable read-only GUC was reset: {error} — if the default now \
+             revokes it, update KNOWN_BYPASSES B-lo / this test"
         ),
     }
 
     // FP guard: a legitimate allowlisted read stays Read through the classifier AND succeeds
     // for the agent — the fail-closed function gate did not over-block the read path.
-    let read = "SELECT count(*) FROM public.allowed_read";
+    let read = "SELECT pg_catalog.count(*) FROM public.allowed_read";
     assert!(
         matches!(gate.gate_sql(read), GateDecision::Allow { .. }),
         "the classifier must still ALLOW an allowlisted read (`count`)"

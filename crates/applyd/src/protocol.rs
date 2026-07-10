@@ -135,10 +135,18 @@ pub enum ErrorCode {
     BlastDrift,
     /// The `_meta` audit append failed — the operation is **not certified
     /// auditable** and so is reported as failed, fail-closed (S5 #75). The
-    /// deterministic write may have committed before the audit failure (the audit
-    /// chain is a separate connection, not co-committed in the MVP); this code says
-    /// so honestly rather than returning a clean success with no audit record.
+    /// deterministic write may have committed before a final audit failure (the
+    /// audit chain is a separate connection, not co-committed); pre-commit audit
+    /// failures abort before commit. This code reports the uncertainty rather
+    /// than returning a clean success or an empty audit result.
     AuditFailed,
+    /// Durable typed-inverse staging/finalization failed or a primary COMMIT
+    /// acknowledgement was ambiguous. A pre-commit staging failure rolls the
+    /// primary write back; post-commit/acknowledgement uncertainty preserves an
+    /// explicit `STAGED` or `REVERTING` record for operator reconciliation.
+    RecoveryFailed,
+    /// A signed operator revert was refused or the inverse transaction failed.
+    RevertFailed,
 }
 
 impl ErrorCode {
@@ -154,6 +162,8 @@ impl ErrorCode {
             ErrorCode::ConfirmMismatch => "CONFIRM_MISMATCH",
             ErrorCode::BlastDrift => "BLAST_DRIFT",
             ErrorCode::AuditFailed => "AUDIT_FAILED",
+            ErrorCode::RecoveryFailed => "RECOVERY_FAILED",
+            ErrorCode::RevertFailed => "REVERT_FAILED",
         }
     }
 
@@ -193,8 +203,17 @@ impl ErrorCode {
                 false,
             ),
             ErrorCode::AuditFailed => (
-                "the audit chain append failed; the deterministic write may have committed but \
-                 is not certified auditable — inspect the _meta chain and the daemon logs",
+                "the authoritative audit chain read/append failed; if this followed a mutation, \
+                 it may have committed but lacks a complete observed outcome — inspect the \
+                 _meta chain, Recovery Store, primary state, and daemon logs",
+                false,
+            ),
+            ErrorCode::RecoveryFailed => (
+                "inspect pgb_audit.write_recovery; reconcile any STAGED or REVERTING record before allowing more writes",
+                false,
+            ),
+            ErrorCode::RevertFailed => (
+                "inspect the recovery record and database constraints; mint a fresh signed revert approval before retrying",
                 false,
             ),
         }
@@ -215,9 +234,10 @@ impl ErrorCode {
     }
 }
 
-/// The applyd JSON-RPC methods (issue #67): the propose→dry_run→approve→apply
-/// lifecycle. `approve` is the operator hop (the signing key NEVER enters the
-/// agent/MCP path; it is presented out-of-band by the operator tool).
+/// The applyd JSON-RPC methods (issue #67): the
+/// propose→dry_run→inspect_approval→approve→apply lifecycle. The operator
+/// signs the inspected canonical binding locally; private signing-key material
+/// never enters the wire protocol or the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     /// Mint a TTL'd proposal for a candidate statement.
@@ -226,10 +246,15 @@ pub enum Method {
     DryRun,
     /// Open an `APPROVAL_REQUIRED` ticket for a dry-run proposal.
     RequestElevation,
-    /// Operator-only: sign the §14.3 grant for a pending request.
+    /// Operator-only: inspect the complete canonical binding before signing.
+    InspectApproval,
+    /// Operator-only: submit locally signed §14.3 grant evidence.
     Approve,
     /// Apply a dry-run + approved proposal under the grant-gated §4 floor.
     Apply,
+    /// Operator-only: consume a signed, single-use approval and execute a
+    /// persisted typed inverse.
+    Revert,
     /// Read the session's hash-chained audit tail.
     GetAudit,
 }
@@ -241,8 +266,10 @@ impl Method {
             "propose" => Method::Propose,
             "dry_run" => Method::DryRun,
             "request_elevation" => Method::RequestElevation,
+            "inspect_approval" => Method::InspectApproval,
             "approve" => Method::Approve,
             "apply" => Method::Apply,
+            "revert" => Method::Revert,
             "get_audit" => Method::GetAudit,
             _ => return None,
         })
@@ -290,6 +317,9 @@ pub struct DryRunResult {
     pub total_rows: u64,
     /// The target's affected-PK-set checksum (`"sha256:…"`).
     pub pk_set_checksum: String,
+    /// Exact typed target keys observed on the configured rehearsal target and covered by
+    /// `pk_set_checksum`.
+    pub exact_pk_set: Vec<pgb_core::PkTuple>,
     /// Whether the write is reversible (a captured typed-inverse exists).
     pub reversible: bool,
     /// The opaque token bound to this dry-run; echoed back at apply.
@@ -323,33 +353,77 @@ pub struct RequestElevationResult {
     /// The suggested cap's `max_wal_bytes`.
     #[serde(default)]
     pub cap_max_wal_bytes: u64,
-    /// **Side-effecting triggers the write fires** (EPIC #91 PR-B §4 disclosure):
-    /// the names of row-level triggers that would fire on the approved rows. A
-    /// trigger may write a relation OUTSIDE the captured inverse (e.g. an audit
-    /// table), whose effect the typed-inverse does NOT undo — so the human is told,
-    /// as a first-class fact at approval, that approving runs these on the approved
-    /// rows. Empty ⇒ no triggers fire.
+    /// Legacy trigger-disclosure field retained for wire compatibility. The
+    /// served v0.1 Exact-key Certified Write Envelope refuses any target with
+    /// triggers, so a valid served binding must leave this empty.
     #[serde(default)]
     pub side_effecting_triggers: Vec<String>,
+    /// Exact typed keys the human is approving. The signed v3 grant binds their
+    /// checksum, so this disclosure cannot be swapped independently.
+    pub exact_pk_set: Vec<pgb_core::PkTuple>,
+    /// Checksum of [`Self::exact_pk_set`] bound into the signed grant.
+    pub pk_set_checksum: String,
 }
 
-/// `approve` params: the OPERATOR hop. The signing-key material is presented
-/// here by the operator tool, NEVER by the agent/MCP. `approver_id` must differ
-/// from the proposal's requester (self-approval refused).
+/// `inspect_approval` params. The daemon chooses the absolute expiry from the
+/// requested TTL and the pending request's own deadline, then returns the exact
+/// canonical binding the operator must inspect and sign.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectApprovalParams {
+    /// The pending approval-request id.
+    pub request_id: String,
+    /// Caller-supplied approver label. It must differ from the proposal requester;
+    /// v0.1 relies on socket/key custody rather than independent IdP attestation.
+    pub approver_id: String,
+    /// The operator-generated, single-use grant nonce.
+    pub nonce: String,
+    /// Requested grant lifetime. The daemon enforces its hard maximum and the
+    /// request's remaining lifetime.
+    pub grant_ttl_millis: u64,
+}
+
+/// Full operator inspection payload. `binding` is canonical and includes the
+/// exact SQL, role/session, dry-run identity/checksum, catalog identity, cap,
+/// nonce, and expiry. `exact_pk_set` discloses the typed keys committed to by
+/// the binding's checksum.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InspectApprovalResult {
+    /// Echo the pending approval-request id.
+    pub request_id: String,
+    /// Echo the caller-supplied approver label.
+    pub approver_id: String,
+    /// Human-readable reason supplied when elevation was requested.
+    pub reason: String,
+    /// Absolute deadline of the pending request.
+    pub request_expires_at_unix_millis: u64,
+    /// Daemon-enforced upper bound on a grant lifetime.
+    pub max_grant_ttl_millis: u64,
+    /// Actual typed keys observed on the operator-provisioned rehearsal target.
+    pub exact_pk_set: Vec<pgb_core::PkTuple>,
+    /// The canonical, proposal-bound grant payload the operator signs locally.
+    pub binding: pgb_policy::GrantBinding,
+    /// Canonical hash of [`Self::binding`], for display and cross-checking.
+    pub binding_hash: String,
+}
+
+/// `approve` params: the OPERATOR hop. Only a locally signed grant and explicit
+/// confirmation evidence cross the socket. `approver_id` must differ from the
+/// proposal's requester (self-approval refused). Unknown fields are rejected so
+/// legacy/private key material can never be silently accepted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApproveParams {
-    /// The approval-request id to sign.
+    /// The approval-request id whose stored proposal must match `binding`.
     pub request_id: String,
     /// The human approver's identity (must differ from the requester).
     pub approver_id: String,
-    /// The approver's Ed25519 signing-key material (hex of the 32-byte seed).
-    /// The applyd verifies the resulting public key matches its configured
-    /// approver pubkey (the apply-time trust root) before signing.
-    pub signing_key_hex: String,
-    /// The single-use nonce for this grant.
-    pub nonce: String,
-    /// The grant TTL in milliseconds.
-    pub grant_ttl_millis: u64,
+    /// Canonical binding returned by `inspect_approval` and signed locally.
+    pub binding: pgb_policy::GrantBinding,
+    /// Ed25519 signature over `binding`'s canonical hash (hex, 64 bytes).
+    pub signature_hex: String,
+    /// Explicit operator confirmation or non-interactive change evidence.
+    pub confirmation_evidence: String,
 }
 
 /// `approve` result: the request was approved + a grant minted in-process. The
@@ -360,6 +434,10 @@ pub struct ApproveResult {
     pub request_id: String,
     /// The grant's single-use nonce (so the operator can confirm).
     pub nonce: String,
+    /// Hash of the canonical binding accepted by the daemon.
+    pub binding_hash: String,
+    /// Absolute expiry of the accepted grant.
+    pub expiry_unix_millis: u64,
 }
 
 /// `apply` params: the agent presents **only** these. No statement/role/session
@@ -386,6 +464,36 @@ pub struct ApplyResult {
     pub rows_written: u64,
     /// Whether a typed-inverse was captured (reversible).
     pub reversible: bool,
+    /// Durable Recovery Receipt. The operator-only revert workflow consumes this
+    /// handle; inverse contents are never returned to the agent.
+    pub recovery_id: String,
+}
+
+/// Operator-only revert parameters. The signature covers recovery id,
+/// approver id, nonce, and expiry using the configured approver key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevertParams {
+    /// Durable Recovery Receipt returned by apply.
+    pub recovery_id: String,
+    /// Human/operator identity bound into the signature.
+    pub approver_id: String,
+    /// Globally single-use nonce persisted in `_meta` before revert.
+    pub nonce: String,
+    /// Wall-clock expiry in Unix milliseconds.
+    pub expiry_unix_millis: u64,
+    /// Ed25519 signature, hex encoded (64 bytes).
+    pub signature_hex: String,
+}
+
+/// Successful operator revert result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevertResult {
+    /// Always true on success.
+    pub reverted: bool,
+    /// Recovery Receipt consumed.
+    pub recovery_id: String,
+    /// Rows restored by the typed inverse.
+    pub rows_restored: u64,
 }
 
 /// `get_audit` params.
@@ -443,7 +551,20 @@ mod tests {
     fn method_parse_is_fail_closed() {
         assert_eq!(Method::parse("apply"), Some(Method::Apply));
         assert_eq!(Method::parse("propose"), Some(Method::Propose));
+        assert_eq!(
+            Method::parse("inspect_approval"),
+            Some(Method::InspectApproval)
+        );
         assert_eq!(Method::parse("nope"), None);
+    }
+
+    #[test]
+    fn approval_wire_rejects_private_key_material() {
+        let err = serde_json::from_value::<ApproveParams>(serde_json::json!({
+            "signing_key_hex": "private-seed-must-never-enter-the-protocol"
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown field `signing_key_hex`"));
     }
 
     #[test]

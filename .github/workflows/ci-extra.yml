@@ -160,15 +160,18 @@ jobs:
         run: cargo test --workspace --locked ${{ matrix.features }}
 
   # ---------------------------------------------------------------------------
-  # Docs checks (cheap, no toolchain): offline markdown link check + typo check.
+  # Docs checks (cheap, no Rust toolchain): capability/claim drift, links, typos.
   # ---------------------------------------------------------------------------
   docs:
-    name: Docs (link check + typos)
+    name: Docs (capabilities + links + typos)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+
+      - name: Capability registry and active-claim drift
+        run: python3 scripts/check-capabilities.py
 
       - name: Markdown link check (offline; README + docs/**)
         uses: lycheeverse/lychee-action@8646ba30535128ac92d33dfc9133794bfdd9b411 # v2.8.0

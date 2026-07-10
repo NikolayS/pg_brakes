@@ -25,7 +25,7 @@ use crate::thresholds::WardenThresholds;
 /// `pg_replication_slots` seam). Production queries PG18; tests script ticks.
 pub trait ActivitySource {
     /// Observe the cluster once (one poll tick).
-    fn observe(&mut self) -> Observation;
+    fn observe(&mut self) -> Result<Observation, String>;
 }
 
 /// Issues the actual cancel/terminate against the cluster (the
@@ -34,7 +34,9 @@ pub trait ActivitySource {
 pub trait Killer {
     /// Terminate (`pg_terminate_backend`) the given agent-tagged backend pid.
     /// The caller has **already** proven the pid is agent-tagged.
-    fn terminate(&mut self, pid: i32);
+    /// Success means PostgreSQL returned `true`, not merely that the query was
+    /// sent. A query error or `false` result must be returned as an error.
+    fn terminate(&mut self, pid: i32) -> Result<(), String>;
 }
 
 /// What one warden tick decided — the auditable outcome (SPEC §4).
@@ -52,6 +54,28 @@ pub struct TickOutcome {
     /// Whether the breaker tripped (or remained tripped) this tick.
     pub breaker_open: bool,
 }
+
+/// A failed tick together with the strict subset of actions PostgreSQL had
+/// already confirmed before the failure occurred.
+///
+/// The confirmed outcome lets the audit Adapter preserve evidence for an early
+/// successful termination without inventing evidence for the termination that
+/// failed. Observation failures carry an empty confirmed outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TickFailure {
+    /// Unambiguous failure text suitable for the process fatal log.
+    pub message: String,
+    /// Actions confirmed before the failure. Never includes a failed kill.
+    pub confirmed_outcome: TickOutcome,
+}
+
+impl std::fmt::Display for TickFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TickFailure {}
 
 /// A pure assessment of one [`Observation`] against the thresholds: which
 /// agent-tagged backends are runaways, which non-agent ones were spared, and
@@ -153,7 +177,7 @@ pub struct WardenLoop<S, K> {
 
 impl<S: ActivitySource, K: Killer> WardenLoop<S, K> {
     /// Build a loop from its seams + thresholds. The breaker cooldown is taken
-    /// from the thresholds; the warden mints its own (unforgeable) credential.
+    /// from the thresholds; the loop creates its in-process marker.
     pub fn new(source: S, killer: K, thresholds: WardenThresholds) -> WardenLoop<S, K> {
         let cooldown = thresholds.breaker_cooldown_millis;
         WardenLoop {
@@ -171,33 +195,50 @@ impl<S: ActivitySource, K: Killer> WardenLoop<S, K> {
     }
 
     /// Run **one** poll tick at the current clock instant: observe, assess, kill
-    /// the agent-tagged runaways, raise slot alarms, and (authenticated) trip
-    /// the breaker if a condition fired. Returns the auditable [`TickOutcome`].
-    pub fn tick(&mut self, clock: &dyn Clock) -> TickOutcome {
+    /// the agent-tagged runaways, raise slot alarms, and trip the local breaker
+    /// model if a condition fired. Returns the resulting [`TickOutcome`].
+    pub fn tick(&mut self, clock: &dyn Clock) -> Result<TickOutcome, TickFailure> {
         // Let any cooldown elapse first (Open → HalfOpen).
         self.breaker.tick(clock);
 
-        let obs = self.source.observe();
+        let obs = self.source.observe().map_err(|message| TickFailure {
+            message: format!("warden observation failed (fail-closed): {message}"),
+            confirmed_outcome: TickOutcome::default(),
+        })?;
         let a = assess(&obs, &self.thresholds);
 
+        let mut terminated_pids = Vec::with_capacity(a.to_terminate.len());
         for pid in &a.to_terminate {
-            self.killer.terminate(*pid);
+            if let Err(message) = self.killer.terminate(*pid) {
+                return Err(TickFailure {
+                    message: format!(
+                        "warden could not confirm pg_terminate_backend({pid}) (fail-closed): {message}"
+                    ),
+                    confirmed_outcome: TickOutcome {
+                        terminated_pids,
+                        spared_non_agent_pids: a.spared_non_agent,
+                        slot_alarms: a.slot_alarms,
+                        breaker_open: !self.breaker.allows_traffic(),
+                    },
+                });
+            }
+            terminated_pids.push(*pid);
         }
 
         if let Some(reason) = a.trip {
-            // Authenticated trip — the warden's own credential. Never forgeable
-            // by the agent/operator principal (SPEC §10.9).
+            // Normal in-process marker-gated transition. This is not an
+            // authenticated warden-to-proxy channel.
             self.breaker
                 .trip(&self.credential, reason, clock)
                 .expect("warden credential always authenticates");
         }
 
-        TickOutcome {
-            terminated_pids: a.to_terminate,
+        Ok(TickOutcome {
+            terminated_pids,
             spared_non_agent_pids: a.spared_non_agent,
             slot_alarms: a.slot_alarms,
             breaker_open: !self.breaker.allows_traffic(),
-        }
+        })
     }
 
     /// Run `n` ticks on the **injected clock cadence**: advance the clock by
@@ -211,13 +252,17 @@ impl<S: ActivitySource, K: Killer> WardenLoop<S, K> {
     /// [`crate::run::run_loop`] — it calls [`tick`](Self::tick) then sleeps
     /// `poll_interval_millis`, auditing each action to the `_meta` chain (S5,
     /// #65; see `docs/spec/SPEC.amendments.md` §S5).
-    pub fn run_ticks(&mut self, clock: &pgb_core::MockClock, n: usize) -> Vec<TickOutcome> {
+    pub fn run_ticks(
+        &mut self,
+        clock: &pgb_core::MockClock,
+        n: usize,
+    ) -> Result<Vec<TickOutcome>, TickFailure> {
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
-            out.push(self.tick(clock));
+            out.push(self.tick(clock)?);
             clock.advance(self.thresholds.poll_interval_millis);
         }
-        out
+        Ok(out)
     }
 }
 
@@ -261,8 +306,8 @@ mod tests {
         }
     }
     impl ActivitySource for ScriptedSource {
-        fn observe(&mut self) -> Observation {
-            self.ticks.pop_front().unwrap_or_default()
+        fn observe(&mut self) -> Result<Observation, String> {
+            Ok(self.ticks.pop_front().unwrap_or_default())
         }
     }
 
@@ -272,8 +317,9 @@ mod tests {
         killed: Vec<i32>,
     }
     impl Killer for RecordingKiller {
-        fn terminate(&mut self, pid: i32) {
+        fn terminate(&mut self, pid: i32) -> Result<(), String> {
             self.killed.push(pid);
+            Ok(())
         }
     }
 
@@ -340,10 +386,85 @@ mod tests {
             RecordingKiller::default(),
             thresholds(),
         );
-        let outcome = wl.tick(&clock);
+        let outcome = wl.tick(&clock).unwrap();
         assert_eq!(outcome.terminated_pids, vec![101]);
         assert_eq!(outcome.spared_non_agent_pids, vec![202]);
         assert_eq!(wl.killer.killed, vec![101], "killer only saw the agent pid");
+    }
+
+    #[test]
+    fn observation_failure_is_fatal_and_cannot_be_mistaken_for_an_empty_tick() {
+        struct FailingSource;
+        impl ActivitySource for FailingSource {
+            fn observe(&mut self) -> Result<Observation, String> {
+                Err("pg_stat_activity permission denied".to_string())
+            }
+        }
+
+        let clock = MockClock::new();
+        let mut wl = WardenLoop::new(FailingSource, RecordingKiller::default(), thresholds());
+        let failure = wl.tick(&clock).unwrap_err();
+
+        assert!(failure.message.contains("observation failed"));
+        assert!(failure.message.contains("permission denied"));
+        assert_eq!(failure.confirmed_outcome, TickOutcome::default());
+        assert!(wl.killer.killed.is_empty());
+    }
+
+    #[test]
+    fn failed_termination_is_not_reported_as_confirmed() {
+        struct RefusingKiller;
+        impl Killer for RefusingKiller {
+            fn terminate(&mut self, pid: i32) -> Result<(), String> {
+                Err(format!("PostgreSQL returned false for pid {pid}"))
+            }
+        }
+
+        let obs = Observation {
+            backends: vec![agent_runaway(101, 120_000)],
+            ..Default::default()
+        };
+        let clock = MockClock::new();
+        let mut wl = WardenLoop::new(ScriptedSource::new(vec![obs]), RefusingKiller, thresholds());
+        let failure = wl.tick(&clock).unwrap_err();
+
+        assert!(failure.message.contains("could not confirm"));
+        assert!(failure.message.contains("returned false"));
+        assert!(failure.confirmed_outcome.terminated_pids.is_empty());
+    }
+
+    #[test]
+    fn termination_failure_preserves_only_earlier_confirmed_pids() {
+        #[derive(Default)]
+        struct SecondKillFails {
+            calls: Vec<i32>,
+        }
+        impl Killer for SecondKillFails {
+            fn terminate(&mut self, pid: i32) -> Result<(), String> {
+                self.calls.push(pid);
+                if self.calls.len() == 2 {
+                    Err("connection lost".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let obs = Observation {
+            backends: vec![agent_runaway(101, 120_000), agent_runaway(102, 120_000)],
+            ..Default::default()
+        };
+        let clock = MockClock::new();
+        let mut wl = WardenLoop::new(
+            ScriptedSource::new(vec![obs]),
+            SecondKillFails::default(),
+            thresholds(),
+        );
+        let failure = wl.tick(&clock).unwrap_err();
+
+        assert_eq!(failure.confirmed_outcome.terminated_pids, vec![101]);
+        assert!(!failure.confirmed_outcome.terminated_pids.contains(&102));
+        assert_eq!(wl.killer.calls, vec![101, 102]);
     }
 
     #[test]
@@ -414,7 +535,7 @@ mod tests {
             RecordingKiller::default(),
             thresholds(),
         );
-        let outcomes = wl.run_ticks(&clock, 3);
+        let outcomes = wl.run_ticks(&clock, 3).unwrap();
         // 3 ticks * 2000ms interval, starting at 1000.
         assert_eq!(clock.monotonic_millis(), 1_000 + 3 * 2_000);
         assert!(!outcomes[0].breaker_open, "closed before the lag tick");
@@ -437,7 +558,7 @@ mod tests {
             RecordingKiller::default(),
             thresholds(),
         );
-        let outcomes = wl.run_ticks(&clock, 7);
+        let outcomes = wl.run_ticks(&clock, 7).unwrap();
         assert!(outcomes[0].breaker_open, "tripped on tick 0 (t=0)");
         // Cooldown is 10_000ms; tick k runs at t = 2000*k. The Open→HalfOpen
         // transition happens at the first tick where t >= 10_000, i.e. tick 5

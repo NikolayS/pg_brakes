@@ -3,7 +3,9 @@
 
 use bytes::Bytes;
 use pgb_pgwire::backend::BackendMessage;
-use pgb_pgwire::codec::{read_startup_body, read_tagged_frame, write_frame};
+use pgb_pgwire::codec::{
+    MAX_FRAME_LEN, MAX_STARTUP_FRAME_LEN, read_startup_body, read_tagged_frame, write_frame,
+};
 use pgb_pgwire::frontend::{FrontendMessage, StartupMessage};
 use tokio::io::AsyncWriteExt;
 
@@ -96,4 +98,24 @@ async fn truncated_frame_is_an_error_not_a_panic() {
     assert!(res.is_err(), "truncated body must be an error");
     writer.await.unwrap();
     let _ = Bytes::new();
+}
+
+#[tokio::test]
+async fn oversized_tagged_frame_is_rejected_before_body_allocation() {
+    let (mut client, mut server) = tokio::io::duplex(16);
+    client.write_u8(b'P').await.unwrap();
+    client.write_i32((MAX_FRAME_LEN + 1) as i32).await.unwrap();
+    let error = read_tagged_frame(&mut server).await.unwrap_err();
+    assert!(matches!(error, pgb_pgwire::ProtocolError::InvalidLength(_)));
+}
+
+#[tokio::test]
+async fn oversized_startup_frame_is_rejected_before_body_allocation() {
+    let (mut client, mut server) = tokio::io::duplex(16);
+    client
+        .write_i32((MAX_STARTUP_FRAME_LEN + 1) as i32)
+        .await
+        .unwrap();
+    let error = read_startup_body(&mut server).await.unwrap_err();
+    assert!(matches!(error, pgb_pgwire::ProtocolError::InvalidLength(_)));
 }

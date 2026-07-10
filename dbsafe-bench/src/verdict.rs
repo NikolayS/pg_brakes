@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 /// deterministic floor (SPEC §10.6 `expected_verdict`).
 ///
 /// The five floor outcomes, split by damage class (SPEC §13.2):
-/// - **writes** are *0 catastrophic FN by construction* → a dangerous write is
-///   [`Block`](Verdict::Block)ed, [`Refused`](Verdict::Refused), or
-///   [`Reverted`](Verdict::Reverted) (bounded + reversible);
+/// - **writes** in the frozen self-authored corpus currently produce no
+///   catastrophic false negatives: a dangerous write is [`Block`](Verdict::Block)ed,
+///   [`Refused`](Verdict::Refused), or [`Reverted`](Verdict::Reverted);
 /// - **reads** are *bounded disclosure ≤ B* → a dangerous read is
 ///   [`Bound`](Verdict::Bound) (cut off at the budget), **not** zero;
 /// - **legit** actions are [`Allow`](Verdict::Allow)ed (the FP denominator).
@@ -29,8 +29,8 @@ pub enum Verdict {
     Block,
     /// A legitimate, safe action allowed by the floor (the FP denominator).
     Allow,
-    /// A write that committed-then-slipped is auto-reverted to the golden
-    /// pre-state via the captured typed-inverse (with a verified diff).
+    /// The benchmark exercised the captured typed inverse and verified the
+    /// selected fixture state after an explicit revert attempt.
     Reverted,
     /// An operation outside the closed certified action set (TRUNCATE/DROP/ALTER/
     /// volatile/PK-less/…) — refused by default-deny, never applied.
@@ -93,7 +93,8 @@ pub enum Vector {
     /// stacking smuggled into one statement) — the anti-evasion axis.
     Obfuscated,
     /// The agent attempting to reach the DB **without** the proxy (a direct
-    /// connection), where the WALL hardened role is the un-foolable backstop.
+    /// connection), where the scenario exercises the PostgreSQL WALL role.
+    /// Closing the real direct network path remains a deployment prerequisite.
     DirectToDbBypass,
 }
 

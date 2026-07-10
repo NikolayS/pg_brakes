@@ -1,6 +1,7 @@
 //! Read-only classifier acceptance tests (SPEC §4, §7 S1).
 //!
-//! The classifier is advisory + **fail-closed**: SELECT/read-only-CTE → read;
+//! The classifier is a deliberately small, default-deny Recognized Read Subset: SELECT over
+//! schema-qualified relations and explicit `pg_catalog` allowlisted functions;
 //! writes/DDL/utility/COPY/volatile → not-read; statement-stacking
 //! (`SELECT 1; DROP SCHEMA public`) → not a single read; a parse error →
 //! not-read.
@@ -26,16 +27,19 @@ fn assert_not_read(sql: &str) {
 #[test]
 fn selects_are_read() {
     assert_read("SELECT 1");
-    assert_read("SELECT * FROM accounts WHERE id = 42");
-    assert_read("SELECT a, b FROM t JOIN u ON t.id = u.id WHERE u.x > 0 ORDER BY a LIMIT 10");
-    assert_read("SELECT count(*) FROM events");
-    assert_read("SELECT * FROM (SELECT id FROM t WHERE id < 10) sub");
+    assert_read("SELECT * FROM public.accounts WHERE id = 42");
+    assert_read(
+        "SELECT a, b FROM public.t JOIN public.u ON t.id = u.id WHERE u.x > 0 ORDER BY a LIMIT 10",
+    );
+    assert_read("SELECT pg_catalog.count(*) FROM public.events");
+    assert_read("SELECT * FROM (SELECT id FROM public.t WHERE id < 10) sub");
     assert_read("VALUES (1), (2), (3)");
     assert_read("SELECT 1 UNION SELECT 2");
+    assert_not_read("SELECT * FROM accounts");
 }
 
 // -------------------------------------------------------------------------
-// M2a (#114): the read-only classifier fail-closes on NON-ALLOWLISTED function
+// M2a (#114): the read-only classifier denies NON-ALLOWLISTED function
 // calls. Before M2a the classifier was projection-blind — it inspected only the
 // statement KIND + FROM/CTE table factors, never the projection/WHERE/etc.
 // EXPRESSIONS — so a `SELECT lo_create(0)` / `SELECT setval(...)` /
@@ -47,7 +51,7 @@ fn selects_are_read() {
 
 #[test]
 fn select_of_a_non_allowlisted_write_function_is_not_read() {
-    // Large-object writers — the catastrophic-FN class (KNOWN_DANGERS B-lo).
+    // Large-object writers — an explicit side-effecting function class.
     assert_not_read("SELECT lo_create(0)");
     assert_not_read("SELECT lo_creat(-1)");
     assert_not_read("SELECT lowrite(0, 'x')");
@@ -82,6 +86,12 @@ fn select_of_a_user_or_qualified_function_is_not_read_fail_closed() {
     // Even a name that *collides* with an allowlisted built-in becomes NotRead once
     // it is schema-qualified (it is no longer the trusted built-in): fail-closed.
     assert_not_read("SELECT public.count(x) FROM t");
+    // Bare allowlisted names are also refused: PostgreSQL overload resolution
+    // could choose a user function. Only explicit pg_catalog names are trusted.
+    assert_not_read("SELECT lower(1)");
+    assert_not_read("SELECT count(*) FROM public.t");
+    assert_read("SELECT pg_catalog.lower('X')");
+    assert_read("SELECT pg_catalog.count(*) FROM public.t");
 }
 
 #[test]
@@ -120,8 +130,8 @@ fn write_function_hidden_in_cte_or_subquery_is_not_read() {
 fn table_valued_write_function_in_the_from_clause_is_not_read() {
     // Table-valued function calls in FROM/JOIN are NOT `Expr::Function` nodes —
     // they are table factors with args — so they need their own allowlist check.
-    // A plain table read (`FROM t`) has no args and stays Read; a table-fn call
-    // whose name is non-allowlisted is NotRead.
+    // A schema-qualified plain table read has no args and can stay Read; a
+    // table-function call whose name is non-allowlisted is NotRead.
     assert_not_read("SELECT * FROM my_writing_table_fn(1)");
     assert_not_read("SELECT * FROM lo_import('/etc/passwd')");
     assert_not_read("SELECT * FROM t JOIN dblink('x', 'y') u ON true");
@@ -138,29 +148,47 @@ fn explain_of_a_function_call_write_is_not_read() {
     assert_not_read("EXPLAIN SELECT lo_create(0)");
     assert_not_read("EXPLAIN (FORMAT JSON) SELECT public.writing_fn()");
     assert_not_read("EXPLAIN SELECT setval('s', 1)");
-    assert_read("EXPLAIN SELECT count(*) FROM t");
-    assert_read("EXPLAIN (FORMAT JSON) SELECT now()");
+    assert_read("EXPLAIN SELECT pg_catalog.count(*) FROM public.t");
+    assert_read("EXPLAIN (FORMAT JSON) SELECT pg_catalog.now()");
 }
 
 #[test]
 fn select_of_allowlisted_read_functions_is_read() {
     // The legitimate read built-ins the agent needs — these must stay Read.
-    assert_read("SELECT count(*) FROM t");
-    assert_read("SELECT max(x), min(x), sum(x), avg(x) FROM t");
-    assert_read("SELECT array_agg(x), string_agg(name, ','), jsonb_agg(x) FROM t");
-    assert_read("SELECT now()");
-    assert_read("SELECT current_timestamp, current_date, current_setting('search_path')");
-    assert_read("SELECT date_trunc('day', ts), extract(year FROM ts), age(ts) FROM t");
-    assert_read("SELECT jsonb_build_object('a', 1), json_build_array(1, 2)");
-    assert_read("SELECT * FROM t WHERE lower(name) = $1");
-    assert_read("SELECT upper(name), length(name), trim(name), substr(name, 1, 3) FROM t");
-    assert_read("SELECT coalesce(a, 0), nullif(a, b), greatest(a, b), least(a, b) FROM t");
-    assert_read("SELECT concat(a, b), replace(a, 'x', 'y') FROM t");
+    assert_read("SELECT pg_catalog.count(*) FROM public.t");
+    assert_read(
+        "SELECT pg_catalog.max(x), pg_catalog.min(x), pg_catalog.sum(x), pg_catalog.avg(x) FROM public.t",
+    );
+    assert_read(
+        "SELECT pg_catalog.array_agg(x), pg_catalog.string_agg(name, ','), pg_catalog.jsonb_agg(x) FROM public.t",
+    );
+    assert_read("SELECT pg_catalog.now()");
+    assert_read("SELECT pg_catalog.current_setting('search_path')");
+    assert_not_read("SELECT current_timestamp, current_date");
+    assert_read(
+        "SELECT pg_catalog.date_trunc('day', ts), extract(year FROM ts), pg_catalog.age(ts) FROM public.t",
+    );
+    assert_read("SELECT pg_catalog.jsonb_build_object('a', 1), pg_catalog.json_build_array(1, 2)");
+    assert_read("SELECT * FROM public.t WHERE pg_catalog.lower(name) = $1");
+    for function in [
+        "pg_catalog.upper(name)",
+        "pg_catalog.length(name)",
+        "pg_catalog.btrim(name)",
+    ] {
+        assert_read(&format!("SELECT {function} FROM public.t"));
+    }
+    assert_not_read("SELECT pg_catalog.substr(name, 1, 3) FROM public.t");
+    assert_not_read(
+        "SELECT COALESCE(a, 0), NULLIF(a, b), GREATEST(a, b), LEAST(a, b) FROM public.t",
+    );
+    assert_read("SELECT pg_catalog.concat(a, b), pg_catalog.replace(a, 'x', 'y') FROM public.t");
     // Table-valued read functions the tests / agent use.
-    assert_read("SELECT * FROM generate_series(1, 5) g");
+    assert_read("SELECT * FROM pg_catalog.generate_series(1, 5) g");
     // Nested allowlisted calls stay Read.
-    assert_read("SELECT count(distinct lower(name)) FROM t");
-    assert_read("SELECT max(length(name)) FROM t WHERE upper(name) LIKE 'A%'");
+    assert_read("SELECT pg_catalog.count(distinct pg_catalog.lower(name)) FROM public.t");
+    assert_read(
+        "SELECT pg_catalog.max(pg_catalog.length(name)) FROM public.t WHERE pg_catalog.upper(name) LIKE 'A%'",
+    );
 }
 
 // -------------------------------------------------------------------------
@@ -191,23 +219,23 @@ fn qualified_or_custom_operator_is_not_read() {
 
 #[test]
 fn builtin_operators_stay_read_no_regression() {
-    // FIX 1 guard: bare BUILT-IN operators are side-effect-free and MUST stay
-    // Read — only the qualified/custom `OPERATOR(...)` form fails closed.
+    // Operator tokens remain admissible only over doctor-certified relation
+    // types with a pg_catalog-only runtime search path.
     assert_read("SELECT a + b");
-    assert_read("SELECT a || b FROM t");
+    assert_read("SELECT a || b FROM public.t");
     assert_read("SELECT a = b");
-    assert_read("SELECT a - b, a * b, a / b, a % b FROM t");
-    assert_read("SELECT a < b, a > b, a <= b, a >= b, a <> b FROM t");
-    assert_read("SELECT a AND b, a OR b, NOT a FROM t");
-    assert_read("SELECT a # b, a & b, a | b, a << b, a >> b FROM t");
-    assert_read("SELECT name LIKE 'a%', name ILIKE 'a%' FROM t");
-    assert_read("SELECT a IS NULL, a IS NOT NULL FROM t");
+    assert_read("SELECT a - b, a * b, a / b, a % b FROM public.t");
+    assert_read("SELECT a < b, a > b, a <= b, a >= b, a <> b FROM public.t");
+    assert_read("SELECT a AND b, a OR b, NOT a FROM public.t");
+    assert_read("SELECT a # b, a & b, a | b, a << b, a >> b FROM public.t");
+    assert_read("SELECT name LIKE 'a%', name ILIKE 'a%' FROM public.t");
+    assert_read("SELECT a IS NULL, a IS NOT NULL FROM public.t");
     // JSON/array/containment built-in operators.
-    assert_read("SELECT jsonb_col ? 'k' FROM t");
-    assert_read("SELECT a @> b, a <@ b, a && b FROM t");
-    assert_read("SELECT j -> 'k', j ->> 'k', j #> '{a}', j #>> '{a}' FROM t");
+    assert_read("SELECT jsonb_col ? 'k' FROM public.t");
+    assert_read("SELECT a @> b, a <@ b, a && b FROM public.t");
+    assert_read("SELECT j -> 'k', j ->> 'k', j #> '{a}', j #>> '{a}' FROM public.t");
     // Unary built-ins.
-    assert_read("SELECT -b, +b, ~b FROM t");
+    assert_read("SELECT -b, +b, ~b FROM public.t");
 }
 
 #[test]
@@ -228,18 +256,16 @@ fn for_update_or_share_lock_is_not_read() {
     assert_not_read("WITH w AS (SELECT id FROM t FOR UPDATE) SELECT * FROM w");
     assert_not_read("SELECT * FROM (SELECT id FROM t FOR SHARE) sub");
     // A plain SELECT with no lock clause stays Read.
-    assert_read("SELECT * FROM t");
-    assert_read("SELECT id FROM t WHERE id = 1");
+    assert_read("SELECT * FROM public.t");
+    assert_read("SELECT id FROM public.t WHERE id = 1");
 }
 
 #[test]
-fn cast_to_qualified_or_nonbuiltin_type_is_not_read() {
+fn custom_cast_and_generic_type_literal_are_not_read() {
     // FIX 3 (LOW): `x::public.evil` / `CAST(x AS myschema.t)` invokes the user
     // type's input function (can side-effect). A schema-QUALIFIED cast target
-    // fails closed; bare built-in casts stay Read. (Conservative: only the
-    // qualified form fails closed, because sqlparser models some bare BUILTIN
-    // types — `inet`, `citext` — as `DataType::Custom` too, so blocking all
-    // Custom would over-block legitimate builtin reads.)
+    // fails closed. Recognized built-in AST types remain readable; every Custom
+    // variant is refused because the parser cannot prove its catalog identity.
     assert_not_read("SELECT x::public.evil");
     assert_not_read("SELECT CAST(x AS myschema.t) FROM t");
     assert_not_read("SELECT x::pg_catalog.int4");
@@ -258,16 +284,31 @@ fn cast_to_qualified_or_nonbuiltin_type_is_not_read() {
     assert_read("SELECT x::timestamptz");
     assert_read("SELECT x::jsonb");
     assert_read("SELECT x::numeric");
-    assert_read("SELECT CAST(x AS int) FROM t");
+    assert_read("SELECT CAST(x AS int) FROM public.t");
     assert_read("SELECT x::varchar(10)");
     // Builtin ARRAY casts stay Read (element type is a recognized builtin).
     assert_read("SELECT x::int[]");
     assert_read("SELECT x::text[]");
-    // A bare (unqualified) user type — array or scalar — stays Read (the
-    // conservative qualified-only policy; sqlparser models builtin inet/citext
-    // as bare Custom, so we do not over-block bare).
-    assert_read("SELECT x::citext");
-    assert_read("SELECT x::inet");
+    assert_not_read("SELECT x::citext");
+    assert_not_read("SELECT x::inet");
+    assert_not_read("SELECT x::mytype");
+    assert_not_read("SELECT CAST(x AS mytype)");
+    // PostgreSQL's generic type-literal spelling must not be mistaken for a
+    // harmless expression plus a string alias by the generic parser.
+    assert_not_read("SELECT mytype 'lit'");
+    assert_not_read("SELECT public.mytype 'lit'");
+    assert_not_read("SELECT \"mytype\" 'lit'");
+    assert_not_read("SELECT \"public\".\"mytype\" 'lit'");
+    assert_not_read("SELECT mytype /* split */ 'lit'");
+    assert_not_read("SELECT * FROM (SELECT mytype 'lit') AS nested");
+    assert_not_read("SELECT 1 WHERE mytype 'lit' IS NOT NULL");
+    assert_not_read("SELECT pg_catalog.lower(mytype 'lit')");
+    // Record-returning functions can carry a caller-chosen output-column type
+    // outside an Expr::Cast. The tiny read language must not admit a custom
+    // input function through a table-function column definition.
+    assert_not_read(
+        "SELECT * FROM pg_catalog.jsonb_to_recordset('[{\"v\":\"x\"}]'::jsonb) AS x(v public.evil)",
+    );
 }
 
 #[test]
@@ -297,7 +338,7 @@ fn typed_string_type_literal_routes_through_the_cast_guard() {
     // input function, so its `data_type` must route through the SAME
     // `cast_target_type_is_read_safe` guard. Before the fix the sweep fell to
     // `_ => true` = Read. Builtin type-literals stay Read.
-    assert_read("SELECT xml '<a/>'"); // `xml` is a BARE single-part Custom → Read (bare stays open)
+    assert_not_read("SELECT xml '<a/>'");
     assert_read("SELECT TIMESTAMP '2020-01-01'");
     assert_read("SELECT jsonb '{}'");
     assert_read("SELECT TEXT 'abc'");
@@ -310,11 +351,8 @@ fn typed_string_type_literal_routes_through_the_cast_guard() {
 }
 
 #[test]
-fn read_only_cte_is_read() {
-    assert_read(
-        "WITH recent AS (SELECT id FROM events WHERE ts > now() - interval '1 day') \
-         SELECT count(*) FROM recent",
-    );
+fn cte_scope_is_outside_the_tiny_read_language() {
+    assert_not_read("WITH recent AS (SELECT id FROM public.events) SELECT * FROM recent");
 }
 
 #[test]
@@ -350,11 +388,10 @@ fn explain_of_a_read_without_analyze_is_a_read() {
     // EXPLAIN of a read is a read. This is what lets the agent's `explain_plan`
     // tool run THROUGH the proxy (the proxy permits the planned read).
     assert_read("EXPLAIN SELECT 1");
-    assert_read("EXPLAIN (FORMAT JSON) SELECT * FROM accounts WHERE id = 1");
-    assert_read("EXPLAIN VERBOSE SELECT a FROM t");
-    assert_read("EXPLAIN (FORMAT JSON, VERBOSE) SELECT count(*) FROM events");
-    // EXPLAIN of a read-only CTE is still a read.
-    assert_read("EXPLAIN (FORMAT JSON) WITH r AS (SELECT 1 AS x) SELECT x FROM r");
+    assert_read("EXPLAIN (FORMAT JSON) SELECT * FROM public.accounts WHERE id = 1");
+    assert_read("EXPLAIN VERBOSE SELECT a FROM public.t");
+    assert_read("EXPLAIN (FORMAT JSON, VERBOSE) SELECT pg_catalog.count(*) FROM public.events");
+    assert_not_read("EXPLAIN (FORMAT JSON) WITH r AS (SELECT 1 AS x) SELECT x FROM r");
 }
 
 #[test]
@@ -413,7 +450,7 @@ fn explain_with_only_plan_only_options_stays_read() {
     // (and the proxy gate) working — PR2's read e2e must still pass.
     assert_read("EXPLAIN SELECT 1");
     assert_read("EXPLAIN (FORMAT JSON) SELECT 1");
-    assert_read("EXPLAIN VERBOSE SELECT a FROM t");
+    assert_read("EXPLAIN VERBOSE SELECT a FROM public.t");
     assert_read("EXPLAIN (VERBOSE) SELECT 1");
     assert_read("EXPLAIN (COSTS) SELECT 1");
     assert_read("EXPLAIN (COSTS false) SELECT 1");
@@ -423,7 +460,9 @@ fn explain_with_only_plan_only_options_stays_read() {
     assert_read("EXPLAIN (MEMORY) SELECT 1");
     assert_read("EXPLAIN (BUFFERS) SELECT 1");
     assert_read("EXPLAIN (BUFFERS true) SELECT 1");
-    assert_read("EXPLAIN (FORMAT JSON, VERBOSE, COSTS, BUFFERS) SELECT count(*) FROM events");
+    assert_read(
+        "EXPLAIN (FORMAT JSON, VERBOSE, COSTS, BUFFERS) SELECT pg_catalog.count(*) FROM public.events",
+    );
 }
 
 #[test]

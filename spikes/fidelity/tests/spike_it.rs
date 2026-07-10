@@ -94,7 +94,7 @@ fn criterion_a_no_drift_prediction_is_exact() {
 }
 
 // ===========================================================================
-//  §10.5 (b) — Typed-inverse restores the GOLDEN PROD STATE, with gaps.
+//  §10.5 (b) — Typed-inverse restores selected fixture state, with gaps.
 // ===========================================================================
 
 #[test]
@@ -103,7 +103,7 @@ fn criterion_b_inverse_restores_golden_state_with_documented_gaps() {
         return;
     };
 
-    // ---- Capture the GOLDEN PROD STATE via the INDEPENDENT differ ----------
+    // ---- Capture the fixture baseline via the independent differ -----------
     let mut diff_client = differ::connect(&pg_url(&admin, &dbname)).expect("differ connect");
     let golden = differ::capture(&mut diff_client).expect("capture golden");
     eprintln!(

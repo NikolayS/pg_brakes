@@ -155,6 +155,8 @@ fn keygen_pubkey_and_seed_are_applyd_compatible() {
         session_id: "sess-compat".to_string(),
         proposal_id: "p-compat".to_string(),
         dry_run_lsn: "3A/7F00C8".to_string(),
+        target_pk_set_checksum: "sha256:test-exact-set".to_string(),
+        target_catalog_identity: None,
         cap: WriteCap::new(1, 4096),
         nonce: "nonce-compat".to_string(),
         expiry_unix_millis: 10_000,

@@ -1,31 +1,31 @@
-//! The clone-provider abstraction + governance (SPEC §4, §10.7, §12).
+//! Clone-provider abstraction and local test lifecycle controls.
 //!
 //! The dry-run engine ([`crate::dry_run`]) rehearses a proposed write against a
-//! [`crate::Rehearsal`] backend. *Where* that rehearsal runs is the clone
-//! provider's concern, and it is the moat: the baseline runs the rehearsal in a
-//! rolled-back txn **on the primary** (holding its locks for the duration, SPEC
-//! §12); the `local` provider runs it on an **isolated `pg_basebackup` clone**
-//! (a separate PG18 cluster on a dedicated port) so the rehearsal has **zero
-//! write/lock impact on the primary** — the preview the product sells (§12,
-//! "clone rehearsal — the moat").
+//! [`crate::Rehearsal`] backend. The Development baseline runs a rolled-back
+//! transaction on its provided connection; the `local` test provider starts a
+//! physical copy under a separate postmaster. That keeps candidate DML locks off
+//! the primary, but base-backup load and copied external dependencies remain.
+//! No DBLab Adapter is implemented here.
 //!
 //! # The seam
 //!
 //! - [`CloneProvider::provision`] → a [`CloneHandle`]: a libpq DSN to rehearse
-//!   against, the clone's LSN + staleness vs prod, and the **governance facts**
-//!   the clone is required to carry (SPEC §4: prod-classified, encryption-at-rest,
-//!   access-logged, documented owner/location).
-//! - [`CloneProvider::destroy`] → **mandatory teardown** (SPEC §4): every clone is
-//!   destroyed after the dry-run, success **or** failure. The success/failure
-//!   paths funnel through [`with_clone`], which always tears down.
+//!   against, the clone's LSN + staleness, and caller/provider-supplied governance
+//!   fields. Those fields are checked for presence; they are not external
+//!   attestation of encryption, logging, ownership, or location.
+//! - [`CloneProvider::destroy`] → required teardown attempt after dry-run success
+//!   or failure. The paths funnel through [`with_clone`], which always calls
+//!   `destroy`; a failed destroy is surfaced to the alarm/reaper hook.
 //!
 //! # Governance (SPEC §4 "clone governance (blocking)")
 //!
-//! A clone is **prod-classified PII**. The non-negotiables, each represented in
-//! [`CloneHandle::governance`]:
+//! A physical copy of production data must be handled as production-classified
+//! data. This library represents expected controls in
+//! [`CloneHandle::governance`], with important limits:
 //!
-//! - **Mandatory teardown** — [`with_clone`] tears down on both arms; a
-//!   [`CloneLedger`] entry is removed only once the cluster is gone.
+//! - **Teardown attempt on both arms** — [`with_clone`] calls `destroy` after
+//!   success or failure; a [`CloneLedger`] entry is removed only once the cluster
+//!   is gone.
 //! - **Orphan-reaper + alarm** (SPEC §10.7) — a clone must NOT survive a killed
 //!   orchestrator. Every provisioned clone is recorded in an **out-of-process
 //!   ledger** ([`CloneLedger`]) that survives the orchestrator's death; a
@@ -33,12 +33,10 @@
 //!   owner died without tearing down) and raises an [`OrphanAlarm`]. The
 //!   integration test kills an orchestrator mid-rehearsal and asserts the reaper
 //!   leaves no cluster/process/dir.
-//! - **RLS/column-grant parity** — the clone must enforce the same RLS policies
-//!   and column grants as prod ([`parity::ParityReport`]); a physical
-//!   `pg_basebackup` clone inherits them byte-for-byte, and the parity check
-//!   proves it (and would catch divergence).
-//! - **Encryption-at-rest / access-logging / documented owner+location** — carried
-//!   on [`CloneGovernance`] and asserted present before a handle is handed out.
+//! - **RLS/column-grant parity** — the comparison reports catalog differences at
+//!   the time it runs; it does not prove broader policy/runtime parity.
+//! - **Encryption/access logging/owner/location** — represented as documentary
+//!   fields. Presence checks do not prove the underlying infrastructure controls.
 
 use std::fmt;
 
@@ -55,30 +53,28 @@ pub use ledger::{
 pub use local::{LocalCloneConfig, LocalCloneProvider, PrimaryRef};
 pub use parity::{ColumnGrant, ParityReport, RlsPolicy, check_parity};
 
-/// Which clone provider backs the rehearsal (SPEC §12.2 `clone.provider`, plus
-/// the founder-approved `local` pivot used for the MVP moat demo).
+/// Which provider kind a rehearsal handle represents.
 ///
 /// This mirrors [`pgb_policy::CloneProvider`] (`none` | `dblab`) and adds
-/// [`ProviderKind::Local`], the `pg_basebackup` isolated-clone provider that
-/// stands in for DBLab where DBLab/Docker is unavailable.
+/// [`ProviderKind::Local`], the local `pg_basebackup` test Adapter. It is not a
+/// DBLab substitute for production governance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderKind {
     /// `none` — the in-txn baseline on the primary (SPEC §12). The "clone" is the
     /// primary itself, rehearsing in a rolled-back txn; staleness is 0 and there
     /// is no isolated cluster to tear down.
     None,
-    /// `local` — an isolated `pg_basebackup` clone cluster on a dedicated port
-    /// (the moat: zero prod write/lock impact).
+    /// `local` — a `pg_basebackup` copy under a separate local postmaster.
     Local,
-    /// `dblab` — Database Lab Engine clones. Runtime-detected; a stub here (not
-    /// required to work in this environment).
+    /// `dblab` — reserved for Database Lab Engine. The current provider is a
+    /// fail-closed stub and never provisions a clone.
     Dblab,
 }
 
 impl ProviderKind {
-    /// Whether this provider isolates the rehearsal from the primary (so a
-    /// rehearsal has zero prod write/lock impact). Only `none` runs on the
-    /// primary itself.
+    /// Whether this provider kind is intended to represent a separate rehearsal
+    /// postmaster. This enum property is not runtime proof of placement or
+    /// external-side-effect isolation.
     pub const fn is_isolated(self) -> bool {
         matches!(self, ProviderKind::Local | ProviderKind::Dblab)
     }
@@ -104,11 +100,9 @@ impl From<pgb_policy::CloneProvider> for ProviderKind {
     }
 }
 
-/// The governance facts a clone is **required** to carry before a rehearsal may
-/// run against it (SPEC §4 "clone governance (blocking)"): a clone is
-/// prod-classified PII, so it must be encrypted at rest, access-logged, and have
-/// a documented owner + location. [`CloneGovernance::assert_compliant`] is
-/// fail-closed: a handle missing any of these is rejected.
+/// Documentary governance fields a provider must populate before this library
+/// hands out a clone handle. [`CloneGovernance::assert_compliant`] rejects
+/// missing/false values; it does not inspect or attest external infrastructure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloneGovernance {
     /// Whether the clone's storage is encrypted at rest (SPEC §4). For the local
@@ -188,15 +182,16 @@ pub struct CloneHandle {
     /// A stable id for the clone (used as the ledger key + in alarms/logs).
     pub clone_id: String,
     /// The libpq connection string the rehearsal runs against. For `none` this is
-    /// the primary's DSN (rehearsal is in-txn there); for `local` it is the
-    /// isolated clone cluster's DSN on its dedicated port.
+    /// the primary's DSN (Development rehearsal is in-txn there); for `local` it
+    /// is the separate local test postmaster's DSN on its dedicated port.
     pub conn: String,
     /// The clone's WAL LSN at provision time (the consistent point it was taken).
     pub lsn: String,
     /// How far behind prod the clone is, in WAL bytes, at provision time. 0 for
     /// the in-txn `none` baseline (it *is* prod).
     pub staleness_lsn_bytes: u64,
-    /// The governance facts (SPEC §4) — asserted compliant before use.
+    /// Provider-supplied governance fields—validated for presence, not externally
+    /// attested.
     pub governance: CloneGovernance,
 }
 
@@ -227,13 +222,13 @@ pub enum CloneError {
     Unavailable(ProviderKind),
 }
 
-/// The clone-provider seam (SPEC §12). An implementor provisions an isolated
-/// rehearsal target and tears it down on demand.
+/// The clone-provider seam. An implementor provisions a rehearsal target and
+/// tears it down on demand.
 ///
 /// Implementations:
-/// - [`local::LocalCloneProvider`] — `pg_basebackup` isolated clone (the moat).
+/// - [`local::LocalCloneProvider`] — local `pg_basebackup` test Adapter.
 /// - [`NoneProvider`] — the in-txn baseline (the "clone" is the primary itself).
-/// - [`DblabProvider`] — runtime-detected DBLab stub (not required here).
+/// - [`DblabProvider`] — fail-closed DBLab placeholder; provisioning is not wired.
 ///
 /// **Governance contract:** [`provision`](CloneProvider::provision) MUST return a
 /// handle whose [`CloneHandle::governance`] is compliant
@@ -248,7 +243,7 @@ pub enum CloneError {
 /// [`destroy`](CloneProvider::destroy) MUST be idempotent and remove the ledger
 /// entry only once the clone is physically gone.
 pub trait CloneProvider {
-    /// Provision an isolated rehearsal target from the configured primary.
+    /// Provision a rehearsal target from the configured primary.
     fn provision(&mut self) -> Result<CloneHandle, CloneError>;
 
     /// Tear down a previously-provisioned clone (mandatory teardown, SPEC §4).
@@ -256,13 +251,12 @@ pub trait CloneProvider {
     fn destroy(&mut self, handle: &CloneHandle) -> Result<(), CloneError>;
 }
 
-/// Run `body` against a freshly-provisioned clone, **always tearing it down**
-/// afterward — the mandatory-teardown guarantee (SPEC §4), on both the success
-/// and the failure arm.
+/// Run `body` against a freshly provisioned clone and always **attempt** teardown
+/// afterward, on both success and failure.
 ///
 /// This is the funnel the dry-run wiring uses: provision → assert governance →
-/// run the rehearsal closure → **teardown regardless of outcome**. If teardown
-/// itself fails the body's result is still returned, but the teardown error is
+/// run the rehearsal closure → attempt teardown regardless of outcome. If teardown
+/// itself fails, the body's result is still returned, but the teardown error is
 /// surfaced via `on_teardown_err` (the orphan-alarm hook) so the reaper/alarm
 /// path (SPEC §10.7) is triggered rather than the failure being swallowed.
 pub fn with_clone<P, T, F>(
@@ -331,8 +325,8 @@ impl CloneProvider for NoneProvider {
             lsn: "0/0".to_string(),
             staleness_lsn_bytes: 0,
             governance: CloneGovernance {
-                // The primary is the production DB; its at-rest posture is the
-                // deployment's, documented as the prod posture.
+                // Documentary placeholder only; this library does not inspect
+                // the primary's storage encryption.
                 encryption_at_rest: true,
                 access_log: self.access_log.clone(),
                 owner: self.owner.clone(),
@@ -349,20 +343,16 @@ impl CloneProvider for NoneProvider {
     }
 }
 
-/// Runtime-detected DBLab provider stub (SPEC §12.2). DBLab is unavailable in
-/// this build environment (founder-approved local-PG18 pivot), so this provider
-/// reports [`CloneError::Unavailable`] from `provision` unless a detection hook
-/// declares DBLab reachable. It exists so `clone.provider: dblab` resolves to a
-/// real, fail-closed [`CloneProvider`] rather than a panic, and so the wiring is
-/// ready when a DBLab endpoint is present.
+/// Fail-closed DBLab provider placeholder. `provision` returns
+/// [`CloneError::Unavailable`] whether or not an endpoint-shaped environment
+/// value exists; no DBLab API call or provenance check is implemented.
 pub struct DblabProvider {
     detected: bool,
 }
 
 impl DblabProvider {
-    /// A DBLab provider that auto-detects availability from the environment
-    /// (`DBLAB_API_URL` present and non-empty ⇒ detected). No network call is
-    /// made here; actual DBLab wiring is out of scope for the local pivot.
+    /// Record whether `DBLAB_API_URL` is present for compatibility tests. This
+    /// performs no network call and does not make provisioning available.
     pub fn detect_from_env() -> Self {
         let detected = std::env::var("DBLAB_API_URL")
             .map(|v| !v.trim().is_empty())
@@ -394,9 +384,8 @@ impl CloneProvider for DblabProvider {
 
 /// Bind a [`CloneHandle`] to a concrete [`Rehearsal`] backend. The dry-run engine
 /// is provider-agnostic — it only sees a [`Rehearsal`] — so a provider's handle
-/// is turned into a rehearsal by a factory the caller supplies (the real PG
-/// backend lives in the env-gated integration tests; production grows a tokio
-/// backend). This trait keeps that binding explicit at the seam.
+/// is turned into a rehearsal by a factory the caller supplies. This trait keeps
+/// that binding explicit; it does not attest where the resulting backend runs.
 pub trait RehearsalFor {
     /// The rehearsal backend type produced for a handle.
     type Backend<'h>: Rehearsal

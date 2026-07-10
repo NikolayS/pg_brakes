@@ -1,10 +1,18 @@
 # pg_brakes — example policy.yaml  (SPEC §10.10, §12.2, §15.1)
 #
-# The single source of per-role policy: the SELECT whitelist, byte/row budgets
-# (single-shot + per-window cumulative), the advisory EXPLAIN-cost/row ceiling,
-# and the autonomy level (L0–L2 in the MVP). Plus the §12.2 component config
+# The runtime source for per-role byte/row budgets (single-shot + per-window
+# cumulative), the advisory EXPLAIN-cost/row ceiling, posture, and typed targets.
+# Plus the §12.2 component config
 # (replica / clone / pitr), the §14.3 approver-set placeholder (CLI signing key),
 # and the §10.9 audit anchor.
+#
+# IMPORTANT: select_whitelist is parsed but not enforced by the proxy or any
+# daemon. An empty list does not deny reads and a listed relation does not grant
+# them. Explicit PostgreSQL SELECT grants define the real read surface, and
+# doctor inventories that granted catalog surface.
+# autonomy is parsed and validated but does not change runtime authorization:
+# Production Read exposes
+# no writes, while Experimental Write always requires signed operator approval.
 #
 # Validation (see `PolicyConfig::validate`) rejects:
 #   * an autonomy level above L2 (L3+ is out of MVP scope),
@@ -16,9 +24,14 @@
 
 version: 1
 
+# This shipped file is also the local demo/CI fixture used by deploy/up.sh, so it
+# opts into development explicitly. Omitting `posture` defaults to
+# `production-read` (read-only + replica-required at proxy startup).
+posture: development
+
 roles:
-  # An application write role: human-in-the-loop (L1), tight budgets, may read
-  # only its own tables.
+  # An application-role example with tight budgets. The whitelist and L1 value
+  # below are documentary placeholders, not runtime authorization.
   app_writer:
     select_whitelist:
       - public.orders
@@ -28,14 +41,16 @@ roles:
       max_rows: 10000           # 10k rows single-shot
       max_plan_cost: 50000.0    # EXPLAIN-cost ceiling (advisory pre-flight gate)
       max_plan_rows: 1000000    # EXPLAIN row ceiling (advisory; independent of the cutoff)
+      # Shared across connections only inside one proxy process. Restart resets
+      # the meter; multiple proxy instances do not coordinate it.
       per_window:
         window_secs: 60         # rolling 60s window
         max_bytes: 10485760     # 10 MiB cumulative / window
         max_rows: 100000        # 100k rows cumulative / window
     autonomy: L1
 
-  # An analytics role: bigger reads, broader whitelist, bounded autonomy (L2)
-  # so routine certified reads run without a human in the loop.
+  # An analytics-role example with larger budgets. Its whitelist and L2 value
+  # are documentary placeholders, not relation or approval enforcement.
   analytics:
     select_whitelist:
       - public.orders
@@ -47,14 +62,16 @@ roles:
       max_rows: 5000000         # 5M rows single-shot
       max_plan_cost: 100000000.0 # EXPLAIN-cost ceiling (large for analytics reads)
       max_plan_rows: 100000000  # EXPLAIN row ceiling (large for analytics reads)
+      # Same process-local/restart/multi-instance scope as above.
       per_window:
         window_secs: 300        # rolling 5m window
         max_bytes: 1073741824   # 1 GiB cumulative / window
         max_rows: 50000000      # 50M rows cumulative / window
     autonomy: L2
 
-  # A locked-down migration role: no autonomy (L0) — every action needs human
-  # approval; reads nothing by default.
+  # A migration-role example with an empty documentary whitelist and L0 label.
+  # Neither changes runtime access; PostgreSQL grants govern reads and the signed
+  # operator workflow governs every Experimental Write.
   migration:
     select_whitelist: []
     budget:
@@ -62,6 +79,7 @@ roles:
       max_rows: 10000
       max_plan_cost: 10000.0    # tight EXPLAIN ceiling for the locked-down role
       max_plan_rows: 100000     # tight EXPLAIN row ceiling for the locked-down role
+      # Same process-local/restart/multi-instance scope as above.
       per_window:
         window_secs: 60
         max_bytes: 10485760
@@ -102,32 +120,38 @@ roles:
 #   secret_ref: "kms://pg-brakes/primary-pw/v1"   # OPTIONAL forward-compat placeholder; NOT
 #                                                  # resolved yet — password from PGB_BACKEND_PASSWORD
 
-# §12.2 — optional read replica (runtime-detected; never silently downgraded). Either the
-# legacy `dsn` string OR the typed BYO `target` (credential-less) may be set.
+# §12.2 — optional typed read-replica target. The legacy free-form `replica.dsn`
+# is rejected because it was never consumed by the proxy. `production-read`
+# requires this target; development may read from the primary.
 replica:
-  dsn: "postgresql://reader@replica.internal:5432/app"
-  # target:                    # the BYO-first typed form (credential-less)
-  #   host: replica.internal
-  #   port: 5432
-  #   database: app
-  #   role: pgb_agent
+  target:                      # credential-less; secret stays out of this file
+    host: replica.internal
+    port: 5432
+    database: app
+    role: pgb_agent
 
 clone:
+  # `dblab` requires an operator-provisioned PGB_REHEARSAL_DSN. Applyd proves a
+  # different running postmaster, but does not provision/attest DBLab, freshness,
+  # governance, or isolation from external side effects. `none` is Development.
   provider: dblab            # none | dblab
 
 pitr:
   enabled: true
 
-# §14.3 — MVP approval mechanism: a CLI-held signing key. The public key is
-# resolved out-of-band (KMS / keyring, §10.9); this is just the reference id.
+# §14.3 — forward-compatible approval-key reference. This field is currently
+# parsed but inert: no KMS/keyring Adapter resolves it. Applyd reads the exact
+# verifying key from PGB_APPROVER_PUBKEY; pgb-cli reads the private seed from
+# PGB_APPROVER_SEED_HEX and signs locally.
 approvers:
   cli_signing_key_id: "kms://pg-brakes/approval-key/v1"
 
 # §0.5 / §10.9 — the audit chain. Two DISTINCT things live here:
 #   * `target` — the credential-less `_meta` DSN LOCATION (where the hash-chained audit
 #     chain lives; commonly co-located on the primary, or a separate audit DB). BYO.
-#   * `anchor_endpoint` — the external append-only / WORM anchor that pins the chain HEAD
-#     (object-lock / transparency log; NOT a Postgres DSN). Wired in S4.
+#   * `anchor_endpoint` — forward-compatible external-anchor location. It is
+#     parsed-but-inert in v0.1; runtime anchoring still uses the local
+#     PGB_ANCHOR_PATH Development Anchor. It is NOT a Postgres DSN.
 audit:
   # target:                    # the BYO `_meta` DSN location (credential-less)
   #   host: db.internal
@@ -153,6 +177,8 @@ audit:
 #
 # The values below are the shipped defaults, made explicit so a deployment can SEE and
 # tune what the warden enforces rather than relying on invisible hardcoded numbers.
+# A breaker trip is audited in warden state, but the proxy does not yet consume
+# it to shed new traffic.
 warden:
   poll_interval_millis: 2000              # poll cadence (SPEC §4: 1–5s). Bounds: (0, 1h].
   max_query_runtime_millis: 60000         # kill an AGENT-tagged backend past this (runaway).

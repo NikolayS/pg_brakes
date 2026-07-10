@@ -1,15 +1,9 @@
-//! The **production grant-gated apply path** (SPEC §14.3, §10.1, §12.2, #66, #45).
+//! Grant-gated apply orchestration for the Experimental Write path.
 //!
-//! [`crate::apply::guarded_apply`] is the reversible half of the moat — the §4
-//! guards (apply-time PK-set re-check, per-op-type reconciliation, fail-closed
-//! reversible pre-image coverage). But until now it had **no production caller**:
-//! every call site was a test, and the §14.3 signed [`pgb_policy::GrantToken`]
-//! (minted when a human approves a blocked action) was consumed *only* by the
-//! CLI's in-process approval demo. The signed grant therefore never gated a real
-//! apply — the "approval is theater" gap the S4 sprint review (#51) flagged.
-//!
-//! This module closes that gap. [`guarded_apply_with_grant`] is the
-//! **generic-schema production caller** (#45) that:
+//! [`guarded_apply_with_grant`] binds the signed [`pgb_policy::GrantToken`] to
+//! the live apply request before delegating to [`crate::apply::guarded_apply`].
+//! It is a real served enforcement path, but it remains non-production and is
+//! restricted by the catalog-backed certified envelope in applyd. It:
 //!
 //! 1. **bridges** a [`pgb_policy::PolicyConfig`] onto the engine's knobs —
 //!    `clone.provider` → [`ProviderKind`] (via the existing `From<CloneProvider>`)
@@ -23,25 +17,23 @@
 //!    expiry. A swapped statement / param / session / proposal, a reused nonce, an
 //!    expired TTL, **or a swapped cap** all REJECT;
 //! 3. only on a valid, single-use, unexpired, proposal-bound grant does it reach
-//!    [`guarded_apply`], which enforces the **approved cap** (rows + WAL bytes)
-//!    **inside** the apply txn — the absolute-magnitude anchor that replaced the
-//!    dropped exact-PK-set checksum (EPIC #91 PR-B).
+//!    [`guarded_apply`], which requires the live typed key set to equal the
+//!    rehearsed set, reconciles the full effect, and enforces the approved cap
+//!    (rows + WAL bytes) inside the apply transaction.
 //!
-//! ## EPIC #91 PR-B — checksum dropped, cap added, atomically
+//! ## Bound identity and magnitude
 //!
-//! The signed `blast_radius_checksum` and the apply-time PK-set recompute it was
-//! re-derived from are **removed**. Identity-steerability is foreclosed by the
-//! **self-determined-predicate gate** (re-asserted structurally here at step (a0)
-//! before the txn opens), and absolute magnitude by the **cap** the human approved
-//! (a bound field in the binding; enforced inside `guarded_apply`). The change is
-//! net **tighten-only**: the cap is added in the same change that drops the
-//! checksum, so magnitude is never unpinned.
+//! The grant binds the target PK-set checksum and the approved cap. Apply re-hashes
+//! the disclosed typed key set against that checksum before opening a transaction,
+//! then compares the live `RETURNING` set exactly. The structural predicate gate
+//! and certified SQL envelope are additional restrictions, not substitutes for
+//! binding the approved row identities.
 //!
 //! **Fail-closed / tighten-only.** The grant gate can only ADD an abort condition;
 //! it never loosens a `guarded_apply` guard. No valid grant ⇒ **abort, no
 //! mutation** — the apply txn is never opened (the grant is checked before any
 //! `begin`). The `NonceStore` and approver `VerifyingKey` are injected so a
-//! shared/durable store and the policy-resolved approver key gate every apply.
+//! shared/durable store and the configured approver key gate every apply.
 //!
 //! Single source of truth: the binding hash, the Ed25519 verify, the nonce store,
 //! and the cap all come from `pgb_core` / `pgb_policy` — this module only
@@ -51,7 +43,8 @@ use pgb_core::{ApplyBarrier, BlastRadius, Clock, WriteCap};
 use pgb_policy::{GrantBinding, GrantError, GrantToken, NonceStore, PolicyConfig};
 
 use crate::apply::{
-    AppliedWrite, ApplyConn, ApplyError, PitrConfig as ApplyPitrConfig, guarded_apply,
+    AppliedWrite, ApplyConn, ApplyError, NoopRecoveryJournal, PitrConfig as ApplyPitrConfig,
+    RecoveryJournal, guarded_apply_with_recovery,
 };
 use crate::dry_run::WriteKind;
 use crate::provider::ProviderKind;
@@ -59,7 +52,7 @@ use crate::provider::ProviderKind;
 /// Bridge the §12.2 policy [`pgb_policy::PitrConfig`] (`pitr.enabled`) onto the
 /// apply engine's [`ApplyPitrConfig`] (which decides the §1 `RecoveryFence`).
 ///
-/// Single source of truth: production reads `pitr.enabled` from one
+/// Single source of truth: the served path reads `pitr.enabled` from one
 /// `policy.yaml`; this is the only place that bit becomes the apply's fence
 /// decision. (The `RecoveryFence` is selected inside [`guarded_apply`] from this.)
 impl From<pgb_policy::PitrConfig> for ApplyPitrConfig {
@@ -80,10 +73,8 @@ impl From<pgb_policy::PitrConfig> for ApplyPitrConfig {
 ///
 /// The remaining bound fields come from elsewhere at apply time: `dry_run_lsn` from
 /// the [`BlastRadius`] grant (`clone_lsn`), and the approved [`WriteCap`] `cap` from
-/// the **grant binding itself** (EPIC #91 PR-B — it is the human's approved
-/// magnitude, carried in the signed grant, then enforced *inside* the apply txn).
-/// The former `blast_radius_checksum` (re-derived from the live DB) is **dropped**;
-/// identity-steerability is now foreclosed by the self-determined-predicate gate.
+/// the grant binding itself. The grant also binds the target PK-set checksum;
+/// guarded apply re-hashes the disclosed exact keys before trusting them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveRequest {
     /// The exact statement text being applied right now.
@@ -134,9 +125,9 @@ pub enum GrantedApplyError {
     /// the dry-run/certify gate) found the predicate references something other
     /// than the immutable single-column PK + literals (a non-PK column or a
     /// subquery), so its row set could be steered to a chosen sensitive row. The
-    /// immutable PK pins the row identity, so a self-determined predicate's row set
-    /// is fixed by the grant-bound `statement_text` alone — this is the structural
-    /// replacement for the dropped exact-PK-set checksum. **No apply txn opened**
+    /// immutable PK constrains how the row set is selected. The separate signed
+    /// checksum and live exact-set reconciliation bind the approved identities.
+    /// **No apply txn opened**
     /// (fail-closed). A grant for such a statement should never exist (the dry-run
     /// gate refuses it before approval); this is the second, independent gate.
     #[error("GRANT REJECTED at apply: predicate is not self-determined (steerable) — {0}")]
@@ -170,7 +161,7 @@ impl BridgedApplyConfig {
 /// grant re-verifies at apply time, under the §4 [`guarded_apply`] guards
 /// (SPEC §14.3, §10.1, §12.2; #66, #45).
 ///
-/// This is the production apply caller. It:
+/// This is the served Experimental Write caller. It:
 ///
 /// 1. bridges `policy` → provider + PITR fence ([`BridgedApplyConfig`]);
 /// 2. cross-checks the grant is internally consistent with `blast_radius` (the
@@ -201,6 +192,41 @@ pub fn guarded_apply_with_grant(
     relation: &str,
     blast_radius: &BlastRadius,
     conn: &mut dyn ApplyConn,
+    barrier: &dyn ApplyBarrier,
+    clock: &dyn Clock,
+) -> Result<(AppliedWrite, BridgedApplyConfig), GrantedApplyError> {
+    let mut recovery = NoopRecoveryJournal;
+    guarded_apply_with_grant_and_recovery(
+        policy,
+        grant,
+        live,
+        verifying_key,
+        nonces,
+        kind,
+        relation,
+        blast_radius,
+        conn,
+        &mut recovery,
+        barrier,
+        clock,
+    )
+}
+
+/// Grant-gated guarded apply with mandatory pre-commit recovery persistence.
+/// The signed grant is verified and consumed before the deterministic-floor apply;
+/// any [`RecoveryJournal`] error rolls the primary transaction back.
+#[allow(clippy::too_many_arguments)]
+pub fn guarded_apply_with_grant_and_recovery(
+    policy: &PolicyConfig,
+    grant: &GrantToken,
+    live: &LiveRequest,
+    verifying_key: &ed25519_dalek::VerifyingKey,
+    nonces: &mut dyn NonceStore,
+    kind: WriteKind,
+    relation: &str,
+    blast_radius: &BlastRadius,
+    conn: &mut dyn ApplyConn,
+    recovery: &mut dyn RecoveryJournal,
     barrier: &dyn ApplyBarrier,
     clock: &dyn Clock,
 ) -> Result<(AppliedWrite, BridgedApplyConfig), GrantedApplyError> {
@@ -275,6 +301,8 @@ pub fn guarded_apply_with_grant(
         session_id: live.session_id.clone(),
         proposal_id: live.proposal_id.clone(),
         dry_run_lsn: blast_radius.clone_lsn.clone(),
+        target_pk_set_checksum: blast_radius.affected.pk_set_checksum[relation].clone(),
+        target_catalog_identity: blast_radius.target_identity.clone(),
         cap,
         nonce: grant.binding.nonce.clone(),
         expiry_unix_millis: grant.binding.expiry_unix_millis,
@@ -285,7 +313,7 @@ pub fn guarded_apply_with_grant(
     //     enforces the approved cap (rows + WAL bytes) INSIDE the apply txn — the
     //     absolute-magnitude anchor. The grant gate is tighten-only: we only reach
     //     here on a fully-valid grant; otherwise we already returned above.
-    let applied = guarded_apply(
+    let applied = guarded_apply_with_recovery(
         &live.proposal_id,
         kind,
         relation,
@@ -293,6 +321,7 @@ pub fn guarded_apply_with_grant(
         cap,
         bridged.pitr,
         conn,
+        recovery,
         barrier,
         clock,
     )?;
@@ -334,6 +363,13 @@ mod tests {
     fn blast_radius_for(proposal_id: &str, rel: &str, ids: &[i64]) -> BlastRadius {
         let mut pk_set_checksum = BTreeMap::new();
         pk_set_checksum.insert(rel.to_string(), checksum_of(rel, ids).as_prefixed());
+        let mut exact_pk_set_by_table = BTreeMap::new();
+        exact_pk_set_by_table.insert(
+            rel.to_string(),
+            ids.iter()
+                .map(|id| PkTuple::single(PkValue::Int(*id)))
+                .collect(),
+        );
         let mut by_table = BTreeMap::new();
         by_table.insert(rel.to_string(), ids.len() as u64);
         let mut effect_by_table = BTreeMap::new();
@@ -342,10 +378,12 @@ mod tests {
             proposal_id: proposal_id.to_string(),
             clone_lsn: "3A/7F00C8".into(),
             staleness_lsn_bytes: 0,
+            target_identity: None,
             affected: Affected {
                 by_table,
                 cascade_by_table: BTreeMap::new(),
                 pk_set_checksum,
+                exact_pk_set_by_table,
                 effect_by_table,
                 total_rows: ids.len() as u64,
             },
@@ -408,6 +446,8 @@ mod tests {
             session_id: live.session_id.clone(),
             proposal_id: live.proposal_id.clone(),
             dry_run_lsn: br.clone_lsn.clone(),
+            target_pk_set_checksum: br.affected.pk_set_checksum[REL].clone(),
+            target_catalog_identity: br.target_identity.clone(),
             cap,
             nonce: nonce.to_string(),
             expiry_unix_millis: expiry,
@@ -438,6 +478,7 @@ mod tests {
         );
         PolicyConfig {
             version: 1,
+            posture: pgb_policy::Posture::Development,
             roles,
             // No BYO primary target in this clone/apply unit fixture (SPEC §0.5).
             primary: None,
@@ -486,6 +527,14 @@ mod tests {
             // PgApplyConn would report it.
             Some("id".to_string())
         }
+        fn certified_target(
+            &mut self,
+            _kind: WriteKind,
+            relation: &str,
+        ) -> Result<pgb_core::RowIdentity, ApplyError> {
+            let (schema, table) = relation.split_once('.').unwrap_or(("public", relation));
+            Ok(pgb_core::RowIdentity::new(schema, table, "id"))
+        }
         fn begin(&mut self, _timeout_ms: u64) -> Result<(), ApplyError> {
             self.inner().began = true;
             Ok(())
@@ -493,7 +542,7 @@ mod tests {
         fn apply_forward(
             &mut self,
             _kind: WriteKind,
-            _relation: &str,
+            target: &pgb_core::RowIdentity,
             _cascade: &[String],
         ) -> Result<ForwardResult, ApplyError> {
             let ids = self.inner().written_ids.clone();
@@ -502,9 +551,10 @@ mod tests {
                 .map(|&id| CapturedRow {
                     pk: PkTuple::single(PkValue::Int(id)),
                     before_image: vec![("status".into(), PkValue::Text("open".into()))],
+                    after_image: vec![("status".into(), PkValue::Text("closed".into()))],
                 })
                 .collect();
-            Ok(ForwardResult::new(written))
+            Ok(ForwardResult::new(target.clone(), written))
         }
         fn xact_tuple_deltas(&mut self) -> Result<Vec<RelationChange>, ApplyError> {
             let n = self.inner().written_ids.len() as u64;

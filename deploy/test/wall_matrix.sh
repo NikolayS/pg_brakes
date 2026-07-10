@@ -130,11 +130,16 @@ badrow(){ printf '  FAIL — %s\n' "$*" >&2; FAIL=$((FAIL+1)); }
 SU() { "$PGBIN/psql" -X -h "$NONPROXY_HOST" -p "$TEST_PORT" -U postgres -d "$AGENT_DB" -v ON_ERROR_STOP=1 -tAqc "$1"; }
 
 # Run SQL AS THE AGENT ROLE from the proxy host (::1, allowed). Captures combined
-# stdout+stderr and the exit code. This is how every deny is *attempted*.
+# stdout+stderr and the exit code. The role's default_transaction_read_only=on is
+# asserted separately below. Each privilege probe then disables that user-settable
+# session default in its own first command, so a PASS proves the underlying grant /
+# privilege outcome rather than being masked by the defense-in-depth GUC.
 AGENT() { # sql -> sets AGENT_OUT, returns psql exit code
   AGENT_OUT="$(PGPASSWORD="$AGENT_PW" "$PGBIN/psql" -X \
     "host=$PROXY_HOST port=$TEST_PORT user=$AGENT_ROLE dbname=$AGENT_DB sslmode=disable" \
-    -v ON_ERROR_STOP=1 -tAqc "$1" 2>&1)"; }
+    -v ON_ERROR_STOP=1 -tAq \
+    -c "SET default_transaction_read_only = off" \
+    -c "$1" 2>&1)"; }
 
 cleanup() {
   if [ -d "$DATADIR/data" ]; then
@@ -321,6 +326,13 @@ else
   badrow "search_path role-level pin missing / contains \$user ($SP)"
 fi
 
+READ_ONLY_DEFAULT="$(SU "SELECT coalesce((SELECT c FROM unnest(rolconfig) c WHERE c LIKE 'default_transaction_read_only=%'),'<unset>') FROM pg_roles WHERE rolname='$AGENT_ROLE'")"
+if [ "$READ_ONLY_DEFAULT" = "default_transaction_read_only=on" ]; then
+  okrow "default_transaction_read_only role defense is enabled ($READ_ONLY_DEFAULT)"
+else
+  badrow "default_transaction_read_only role defense missing ($READ_ONLY_DEFAULT)"
+fi
+
 # --------------------------------------------------------------------------------------
 # B. Predefined-role REVOKEs — proven by ATTEMPTING the capability each grants.
 # --------------------------------------------------------------------------------------
@@ -491,7 +503,7 @@ assert_denied "agent cannot CREATE EXTENSION postgres_fdw (egress)" \
 #    residual), then prove the DB-level DENY in section G-LOCKDOWN below (after the lockdown's
 #    blanket `REVOKE EXECUTE ON ALL FUNCTIONS … FROM PUBLIC` strips it). On a shared BYO DB
 #    the agent's containment against such a function rests, split by path, NOT on a DB revoke:
-#    THROUGH THE PROXY (the realistic agent path) the M2a fail-closed read classifier
+#    THROUGH THE PROXY (the realistic agent path), the default-deny Recognized Read Subset
 #    (#114/#115) Blocks the very call — `SELECT public.pgb_secdef_write()` references a
 #    NON-allowlisted (and schema-qualified) function, so the SELECT classifies NotRead and the
 #    proxy floor rejects it BEFORE it reaches the DB (the classifier gates the CALL by name; it
@@ -561,7 +573,8 @@ assert_allowed "INVARIANT: whitelisted SELECT still works regardless of search_p
 
 # Restore the role-level pin for the rest of the run + clean state (the migration would do
 # this on its next apply; we re-pin here so the cluster ends in the hardened shape).
-SU "ALTER ROLE $AGENT_ROLE SET search_path = pg_catalog, \"public\";" >/dev/null
+SU "ALTER ROLE $AGENT_ROLE SET search_path = pg_catalog, \"public\"; \
+    ALTER ROLE $AGENT_ROLE SET default_transaction_read_only = on;" >/dev/null
 
 # --------------------------------------------------------------------------------------
 # H. Layer 0 NETWORK BOUNDARY — agent from non-proxy origin REFUSED; from proxy ALLOWED.

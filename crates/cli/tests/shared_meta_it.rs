@@ -5,7 +5,8 @@
 //! `pgb_proxy::Recorder`) AND a **CLI approve** (driven through the real
 //! `pgb_cli::ApprovalFlow`) land on the **same** persistent `_meta` chain — one
 //! genesis, hash-chained appends from both components — `verify_chain` passes,
-//! and the external-WORM anchored head **matches** the chain head.
+//! and the local Development Anchor head **matches** the chain head. The file is
+//! deletable/re-baselinable; this is integration evidence, not production WORM.
 //!
 //! Runs only when `PG_BRAKES_IT=1`. Run with:
 //!
@@ -97,7 +98,10 @@ fn setup_fresh_db(tag: &str) -> String {
     db_admin
         .batch_execute(&schema_sql())
         .expect("apply audit _meta schema");
-    rewrite_role(&db_url, "pgb_audit_writer", "pgb_audit_writer_dev_pw")
+    format!(
+        "{} sslmode=disable",
+        rewrite_role(&db_url, "pgb_audit_writer", "pgb_audit_writer_dev_pw")
+    )
 }
 
 fn store_with_key() -> LocalSecretStore {
@@ -127,7 +131,8 @@ fn proxy_reject_and_cli_approve_share_one_anchored_meta_chain() {
     let _ = std::fs::remove_file(&anchor_path);
     let clock = MockClock::starting_at(1_700_000_000_000);
 
-    // ONE boot handle over the real `_meta` writer DSN + DURABLE WORM → one
+    // One boot handle over the real `_meta` writer DSN + persistent local
+    // Development Anchor → one
     // canonical chain, anchored to a file that survives restarts.
     let mut boot =
         AuditBoot::connect_with_anchor(&writer_dsn, &store_with_key(), 30_000, &anchor_path)
@@ -165,6 +170,9 @@ fn proxy_reject_and_cli_approve_share_one_anchored_meta_chain() {
         role: "app_writer".to_string(),
         session_id: "cli-sess".to_string(),
         dry_run_lsn: "3A/7F00C8".to_string(),
+        target_pk_set_checksum: "sha256:test-exact-set".to_string(),
+        target_catalog_identity: None,
+        exact_pk_set: vec![pgb_core::PkTuple::single(pgb_core::PkValue::Int(42))],
         cap: pgb_core::WriteCap::new(8, 4096),
     };
     let op = Operation::Update {
@@ -209,7 +217,7 @@ fn proxy_reject_and_cli_approve_share_one_anchored_meta_chain() {
     }
     verify_chain(&records).expect("the SHARED chain verifies (one genesis, both components)");
 
-    // ---- Anchor the canonical chain to the durable WORM; head matches ----
+    // ---- Compare the canonical chain with the retained local anchor. ----
     // The real fail-closed boot sequence (genesis baseline here): verify (nothing
     // prior) + anchor the current head durably.
     boot.verify_then_anchor(clock.monotonic_millis())
@@ -223,7 +231,7 @@ fn proxy_reject_and_cli_approve_share_one_anchored_meta_chain() {
 
     eprintln!(
         "[it] proxy REJECT + CLI APPROVE on ONE `_meta` chain ({} records, single genesis); \
-         verify_chain OK; durable anchored head matches",
+         verify_chain OK; local Development Anchor head matches",
         records.len()
     );
     let _ = std::fs::remove_file(&anchor_path);

@@ -31,7 +31,7 @@ use common::{
     PgRehearsal, account_balances, base_pgurl, create_seeded_db, current_wal_lsn, drop_db,
     it_enabled, row_count, staleness_lsn_bytes,
 };
-use pgb_clone_orchestrator::{DryRunError, NotSelfDetermined, dry_run, propose};
+use pgb_clone_orchestrator::{DryRunError, dry_run, propose};
 use pgb_core::{BlastRadius, LockMode, SystemClock};
 
 /// Skip-guard: returns `None` (printing why) when the IT gate is unset so the
@@ -124,12 +124,13 @@ fn marquee_no_where_update_previews_and_leaves_primary_unchanged() {
     let reparsed: BlastRadius = serde_json::from_str(&json).unwrap();
     assert_eq!(br, reparsed, "blast-radius record must round-trip");
 
-    // ===== THE GUARANTEE: the primary rows are UNCHANGED (rolled back). =====
+    // Ordinary transactional account-row changes are rolled back. This assertion
+    // does not cover sequence, remote, filesystem, or external side effects.
     let after = account_balances(&mut client);
     eprintln!("[marquee] post-dry-run balances: {after:?}");
     assert_eq!(
         before, after,
-        "dry-run must NOT persist: balances must be byte-for-byte unchanged"
+        "dry-run must not persist the tested account-balance changes"
     );
     assert!(
         after.values().all(|&b| b != 0),
@@ -750,11 +751,16 @@ fn self_determined_pk_predicate_is_allowed_grant_path() {
     let Some((admin, dbname, mut client)) = setup("sd_allow") else {
         return;
     };
-    // The MARQUEE PK-only shape: `WHERE id % 2 = 0`. Every column ref is the
-    // immutable PK → self-determined → ALLOWED (reaches rehearsal, rolls back).
+    client
+        .batch_execute(
+            "DROP TABLE public.entries; \
+             DROP TRIGGER accounts_audit_aud ON public.accounts;",
+        )
+        .unwrap();
+    // Exact literal key set on an ordinary, side-effect-free target.
     let before = account_balances(&mut client);
     let clock = SystemClock::new();
-    let statement = "UPDATE public.accounts SET balance = 0 WHERE id % 2 = 0";
+    let statement = "UPDATE public.accounts SET balance = 0 WHERE id IN (2, 4, 6, 8)";
     let proposal = propose(statement, None, &clock);
     let br = {
         let inner_clock = SystemClock::new();
@@ -768,7 +774,7 @@ fn self_determined_pk_predicate_is_allowed_grant_path() {
     assert!(!br.predicate_volatile);
     // Rolled back — no persistence.
     assert_eq!(account_balances(&mut client), before);
-    eprintln!("[sd_allow] `id % 2 = 0` ALLOWED (self-determined), DB unchanged");
+    eprintln!("[sd_allow] exact PK list ALLOWED, DB unchanged");
     drop_db(&admin, &dbname);
 }
 
@@ -791,14 +797,7 @@ fn steerable_non_pk_column_predicate_is_refused_grant_path() {
         dry_run(&proposal, &mut backend, &clock).unwrap_err()
     };
     eprintln!("[sd_refuse_col] refused as expected: {err}");
-    match err {
-        DryRunError::NotSelfDetermined(NotSelfDetermined::NonPkColumn {
-            ref referenced, ..
-        }) => {
-            assert_eq!(referenced, "owner")
-        }
-        other => panic!("expected NotSelfDetermined(NonPkColumn), got {other:?}"),
-    }
+    assert!(matches!(err, DryRunError::NotRehearsable(_)), "{err:?}");
     // Untouched — the steerable write never ran.
     assert_eq!(account_balances(&mut client), before);
     drop_db(&admin, &dbname);
@@ -822,13 +821,7 @@ fn steerable_subquery_predicate_is_refused_grant_path() {
         dry_run(&proposal, &mut backend, &clock).unwrap_err()
     };
     eprintln!("[sd_refuse_subq] refused as expected: {err}");
-    assert!(
-        matches!(
-            err,
-            DryRunError::NotSelfDetermined(NotSelfDetermined::Subquery)
-        ),
-        "expected NotSelfDetermined(Subquery), got {err:?}"
-    );
+    assert!(matches!(err, DryRunError::NotRehearsable(_)), "{err:?}");
     assert_eq!(account_balances(&mut client), before);
     drop_db(&admin, &dbname);
 }

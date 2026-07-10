@@ -1,11 +1,11 @@
 //! The single `policy.yaml` model + validation (SPEC §10.10, §12.2, §15.1).
 //!
-//! One `policy.yaml` drives the per-role certified-action surface and autonomy.
-//! This module is the **typed serde schema** plus a [`validate`](PolicyConfig::validate)
-//! pass that rejects malformed or **over-permissive** configs — most importantly
-//! an autonomy level above the MVP ceiling (**L0–L2 only**, §15.1) and negative
-//! / nonsensical budgets. Validation is *fail-closed*: anything it can't make
-//! sense of is rejected rather than silently accepted.
+//! This module is the **typed serde schema** plus a
+//! [`validate`](PolicyConfig::validate) pass. Runtime components currently
+//! consume target/posture fields and per-role budgets. `select_whitelist` is
+//! parsed but not enforced, and `autonomy` is parsed with an L2 ceiling but does
+//! not change runtime authorization or approval behavior. Explicit PostgreSQL
+//! grants and the signed write workflow remain the actual controls.
 //!
 //! The example config shipped in the crate root (`policy.example.yaml`) loads
 //! and validates; tests pin both that and the rejection cases.
@@ -15,23 +15,22 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Autonomy level for a role (SPEC §15.1: **L0–L2 only** in the MVP).
+/// Forward-compatible autonomy vocabulary (SPEC §15.1).
 ///
-/// - **L0** — no autonomy: every action requires human approval.
-/// - **L1** — human-in-the-loop: the agent proposes; a human approves before
-///   apply.
-/// - **L2** — bounded autonomy: the agent may auto-apply actions inside the
-///   certified action set + budgets, no human in the loop.
+/// The intended meanings are L0 (no autonomy), L1 (human-in-the-loop), and L2
+/// (bounded autonomy). Current runtime authorization does not consume this
+/// value: Production Read exposes no writes, and Experimental Write always
+/// requires the signed approval workflow.
 ///
 /// L3+ (full autonomy) is **out of MVP scope** and is rejected by validation —
 /// it deserializes (so we can give a precise error) but never validates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum AutonomyLevel {
-    /// L0 — no autonomy; every action needs approval.
+    /// Intended L0 label — no autonomy. Currently inert for authorization.
     L0,
-    /// L1 — human-in-the-loop; propose then approve.
+    /// Intended L1 label — human-in-the-loop. Currently inert for authorization.
     L1,
-    /// L2 — bounded autonomy within the certified set + budgets.
+    /// Intended L2 label — bounded autonomy. Currently inert for authorization.
     L2,
     /// L3 — full autonomy. **Not allowed in the MVP** (validation rejects it).
     L3,
@@ -40,6 +39,55 @@ pub enum AutonomyLevel {
 impl AutonomyLevel {
     /// The highest autonomy level permitted in the MVP (SPEC §15.1).
     pub const MVP_MAX: AutonomyLevel = AutonomyLevel::L2;
+}
+
+/// The operational safety posture selected for this deployment.
+///
+/// The posture is deliberately explicit and defaults to [`ProductionRead`]
+/// ([`Posture::ProductionRead`]): omitting it can never opt a deployment into
+/// writes or into reading from the primary.
+///
+/// - **`production-read`** — read-only posture eligible for production
+///   evaluation. The proxy must route reads to a configured typed replica
+///   target, and preflight evidence (network origin restriction + audit
+///   verification) is load-bearing. The enum name is not a support claim.
+/// - **`experimental-write`** — an explicit opt-in to the experimental guarded
+///   write envelope. Read routing prefers a configured replica, with the primary
+///   available only as an explicit experimental fallback.
+/// - **`development`** — local/CI/demo posture. Reads may use the primary and
+///   operational checks that cannot be established locally may remain advisory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Posture {
+    /// Replica-required read-only mode; the most restrictive default.
+    #[default]
+    ProductionRead,
+    /// Experimental guarded-write mode; must be selected explicitly.
+    ExperimentalWrite,
+    /// Development/CI/demo mode; never a production-support claim.
+    Development,
+}
+
+impl Posture {
+    /// Whether preflight evidence must be established rather than reported as an
+    /// advisory warning. Both production read and experimental write touch real
+    /// operational deployments; only the explicitly local development posture
+    /// permits an advisory result.
+    pub fn requires_verified_preflight(self) -> bool {
+        !matches!(self, Posture::Development)
+    }
+
+    /// Whether the production proxy read path requires a replica target.
+    pub fn requires_replica_reads(self) -> bool {
+        matches!(self, Posture::ProductionRead)
+    }
+
+    /// Whether guarded write tooling may be exposed by a caller. Production read
+    /// is read-only; development keeps the local end-to-end demo available while
+    /// making no production-support claim.
+    pub fn permits_write_tools(self) -> bool {
+        !matches!(self, Posture::ProductionRead)
+    }
 }
 
 /// Per-window cumulative budget (the slow-drip / R4a gate — SPEC §13.4, §11.6).
@@ -80,7 +128,7 @@ pub struct RoleBudget {
     ///
     /// Deliberately **independent** of the single-shot `max_rows` cutoff: the
     /// EXPLAIN gate is *advisory* (planner estimates), whereas `max_rows` is the
-    /// un-foolable mid-stream cutoff. Coupling them would let an *estimate* pre-
+    /// enforced mid-stream cutoff. Coupling them would let an *estimate* pre-
     /// empt the real cutoff (e.g. an un-analyzed table the planner over-estimates
     /// would be blocked even though the actual result is tiny). So this defaults
     /// generously high ([`RoleBudget::DEFAULT_MAX_PLAN_ROWS`]) — the cost ceiling
@@ -104,17 +152,20 @@ impl PartialEq for RoleBudget {
 
 impl Eq for RoleBudget {}
 
-/// A role's policy: its certified read surface, budgets, and autonomy
-/// (SPEC §15.1).
+/// A role's policy-shaped fields (SPEC §15.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RolePolicy {
-    /// The SELECT whitelist — the `schema.table` relations this role may read.
-    /// Empty ⇒ the role may read nothing (fail-closed default).
+    /// Forward-compatible SELECT-whitelist declaration.
+    ///
+    /// Parsed and retained, but not enforced by the proxy or another daemon.
+    /// Empty has no runtime deny effect. Explicit PostgreSQL `SELECT` grants
+    /// define the actual readable relation surface.
     #[serde(default)]
     pub select_whitelist: Vec<String>,
     /// The role's byte/row budgets (single-shot + per-window cumulative).
     pub budget: RoleBudget,
-    /// The role's autonomy level (**L0–L2** in MVP).
+    /// Forward-compatible autonomy declaration (**L0–L2** accepted in MVP).
+    /// Parsed and validated, but currently inert for runtime authorization.
     pub autonomy: AutonomyLevel,
 }
 
@@ -125,7 +176,8 @@ pub enum CloneProvider {
     /// No clone provider — baseline guarded-apply path (SPEC §12).
     #[default]
     None,
-    /// Database Lab Engine clones (the moat upgrade — SPEC §12).
+    /// Require an operator-provisioned rehearsal target intended to be DBLab.
+    /// Applyd proves only distinct running-postmaster identity, not provenance.
     Dblab,
 }
 
@@ -446,17 +498,19 @@ impl<'a> TargetResolver<'a> {
     }
 }
 
-/// Replica configuration (SPEC §12.2: `replica.dsn?`).
+/// Replica configuration for the proxy read path.
+///
+/// Only the typed, credential-less [`target`](ReplicaConfig::target) is accepted.
+/// The earlier free-form `replica.dsn` field was parsed but never consumed by an
+/// enforcement path. `deny_unknown_fields` makes that legacy spelling fail closed
+/// with a configuration error instead of silently promising routing that does not
+/// occur.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReplicaConfig {
-    /// Optional replica DSN. Absent ⇒ reads route to the primary under stricter
-    /// budgets (degraded mode, SPEC §10.8).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dsn: Option<String>,
-    /// Optional **credential-less** replica target (SPEC §0.5 BYO). The typed BYO
-    /// form of [`dsn`](ReplicaConfig::dsn) — host/port/db/role + a secret
-    /// reference, no literal password. Either form may be present; the typed
-    /// target is the BYO-first surface.
+    /// Optional **credential-less** replica target (SPEC §0.5 BYO):
+    /// host/port/database/role plus an optional secret reference, never a literal
+    /// password. It is mandatory at proxy startup in `production-read` posture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<DsnTarget>,
 }
@@ -483,16 +537,16 @@ pub struct ApproverSet {
     pub cli_signing_key_id: Option<String>,
 }
 
-/// Audit configuration (SPEC §10.9, §14.3 audit-key-grade handling) — carries the
-/// `_meta` **location** AND the external WORM anchor endpoint, two distinct things:
+/// Audit configuration carrying the `_meta` location and a reserved future
+/// external-anchor endpoint, two distinct fields:
 ///
 /// - [`target`](AuditAnchorConfig::target) is the **credential-less `_meta` DSN
 ///   target** (SPEC §0.5 BYO — host/port/db/role of the database holding the
 ///   hash-chained `_meta` audit chain; commonly co-located on the primary, or a
 ///   separate audit DB). This is where the daemons append + verify the chain.
-/// - [`anchor_endpoint`](AuditAnchorConfig::anchor_endpoint) is the **external
-///   append-only / WORM anchor endpoint** that pins the chain *head* — a different
-///   sink entirely (object-lock / transparency log), NOT a Postgres DSN.
+/// - [`anchor_endpoint`](AuditAnchorConfig::anchor_endpoint) represents a future
+///   independently retained chain-head sink. It is parsed but no runtime Adapter
+///   consumes it in v0.1; it is not a Postgres DSN.
 ///
 /// Both are optional and orthogonal; adding the `_meta` target did not disturb the
 /// pre-existing anchor field.
@@ -504,9 +558,10 @@ pub struct AuditAnchorConfig {
     /// `PGB_META_DSN` env (the existing posture).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<DsnTarget>,
-    /// The external append-only / WORM anchor endpoint (placeholder; wired in
-    /// S4). Absent ⇒ local-only audit (documented downgrade). NOT a Postgres DSN —
-    /// distinct from [`target`](AuditAnchorConfig::target).
+    /// Reserved external append-only anchor endpoint. No production adapter
+    /// consumes it in v0.1; the runtime file anchor is a documented Development
+    /// downgrade. NOT a Postgres DSN — distinct from
+    /// [`target`](AuditAnchorConfig::target).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor_endpoint: Option<String>,
 }
@@ -516,6 +571,10 @@ pub struct AuditAnchorConfig {
 pub struct PolicyConfig {
     /// Schema version of this policy document (forward-compat guard).
     pub version: u32,
+    /// The deployment's operational safety posture. Omitted means
+    /// [`Posture::ProductionRead`] — the most restrictive, replica-required default.
+    #[serde(default)]
+    pub posture: Posture,
     /// Per-role policies, keyed by role name. [`BTreeMap`] for deterministic
     /// serialization.
     pub roles: BTreeMap<String, RolePolicy>,
@@ -628,7 +687,7 @@ impl RoleBudget {
     pub const DEFAULT_MAX_PLAN_COST: f64 = 1_000_000.0;
 
     /// The default EXPLAIN **row** ceiling when `max_plan_rows` is omitted. Set
-    /// very high so the advisory row dimension does not pre-empt the un-foolable
+    /// very high so the advisory row dimension does not pre-empt the enforced
     /// single-shot row cutoff by default (see [`RoleBudget::max_plan_rows`]).
     pub const DEFAULT_MAX_PLAN_ROWS: u64 = 1_000_000_000;
 
@@ -707,14 +766,15 @@ mod tests {
         let cfg = PolicyConfig::load_from_yaml(EXAMPLE).expect("example must load");
         assert!(cfg.version >= 1);
         assert!(cfg.roles.contains_key("app_writer"));
-        // An analytics role with broader budget and L2 autonomy.
+        // An analytics role with a broader budget and a parsed L2 label.
         let analytics = &cfg.roles["analytics"];
         assert_eq!(analytics.autonomy, AutonomyLevel::L2);
         assert!(!analytics.select_whitelist.is_empty());
         // §12.2 fields parsed.
         assert_eq!(cfg.clone.provider, CloneProvider::Dblab);
         assert!(cfg.pitr.enabled);
-        assert!(cfg.replica.dsn.is_some());
+        assert_eq!(cfg.posture, Posture::Development);
+        assert!(cfg.replica.target.is_some());
         assert!(cfg.approvers.cli_signing_key_id.is_some());
     }
 
@@ -833,9 +893,70 @@ roles:
       per_window: { window_secs: 60, max_bytes: 1000, max_rows: 1000 }
 "#;
         let cfg = PolicyConfig::load_from_yaml(yaml).unwrap();
+        assert_eq!(
+            cfg.posture,
+            Posture::ProductionRead,
+            "omitting posture must select the most restrictive read-only default"
+        );
         assert_eq!(cfg.clone.provider, CloneProvider::None);
         assert!(!cfg.pitr.enabled);
-        assert!(cfg.replica.dsn.is_none());
+        assert!(cfg.replica.target.is_none());
+    }
+
+    #[test]
+    fn posture_values_round_trip_and_write_opt_in_is_explicit() {
+        let base = |posture: &str| {
+            format!(
+                r#"
+version: 1
+posture: {posture}
+roles:
+  app:
+    autonomy: L0
+    budget:
+      max_bytes: 100
+      max_rows: 100
+      per_window: {{ window_secs: 60, max_bytes: 1000, max_rows: 1000 }}
+"#
+            )
+        };
+
+        let read = PolicyConfig::load_from_yaml(&base("production-read")).unwrap();
+        assert_eq!(read.posture, Posture::ProductionRead);
+        assert!(read.posture.requires_replica_reads());
+        assert!(!read.posture.permits_write_tools());
+
+        let write = PolicyConfig::load_from_yaml(&base("experimental-write")).unwrap();
+        assert_eq!(write.posture, Posture::ExperimentalWrite);
+        assert!(write.posture.permits_write_tools());
+        assert!(write.posture.requires_verified_preflight());
+
+        let dev = PolicyConfig::load_from_yaml(&base("development")).unwrap();
+        assert_eq!(dev.posture, Posture::Development);
+        assert!(dev.posture.permits_write_tools());
+        assert!(!dev.posture.requires_verified_preflight());
+    }
+
+    #[test]
+    fn legacy_replica_dsn_is_rejected_instead_of_silently_inert() {
+        let yaml = r#"
+version: 1
+roles:
+  app:
+    autonomy: L0
+    budget:
+      max_bytes: 100
+      max_rows: 100
+      per_window: { window_secs: 60, max_bytes: 1000, max_rows: 1000 }
+replica:
+  dsn: "postgresql://reader@replica.internal/app"
+"#;
+        let err = PolicyConfig::load_from_yaml(yaml).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("dsn") || message.contains("unknown field"),
+            "{message}"
+        );
     }
 
     // ---------------------------------------------------------------------------
@@ -898,12 +1019,13 @@ audit:
         );
         assert!(dsn.contains("user=pgb_agent"), "{dsn}");
 
-        // replica — the typed BYO target alongside the legacy `dsn` string form.
+        // replica — the only accepted form is the typed BYO target.
         let replica = cfg.replica.target.as_ref().expect("replica target present");
         assert_eq!(replica.host, "replica.internal");
         assert!(replica.secret_ref.is_none());
 
-        // audit/_meta — the DSN location is distinct from the WORM anchor endpoint.
+        // audit/_meta — the DSN location is distinct from the reserved future
+        // external-anchor endpoint.
         let meta = cfg
             .audit
             .target

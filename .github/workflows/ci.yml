@@ -73,6 +73,10 @@ jobs:
       - name: rust-only gate — no non-Rust toolchain residuals
         run: |
           bash -n deploy/up.sh
+          bash -n deploy/read-only-up.sh
+          bash -n deploy/read-only-down.sh
+          bash -n deploy/test/read_only_state_guards.sh
+          bash deploy/test/read_only_state_guards.sh
           bash deploy/test/no_node_residuals.sh
 
   # NOTE: the deployable MCP server is the native Rust `pgb-mcp` (crate
@@ -204,6 +208,9 @@ jobs:
       - name: IT — pgb-cli doctor BYO preflight (fail-closed vs hardened)
         run: cargo test -p pgb-cli --test doctor_it --locked -- --nocapture --test-threads=1
 
+      - name: IT — shared PostgreSQL transport (verified TLS, hostname, no downgrade)
+        run: cargo test -p pgb-pg-client --test tls_it --locked -- --nocapture --test-threads=1
+
       - name: IT — dbsafe-bench gate has teeth (gate_it, direct-to-DB WALL bypass)
         run: cargo test -p dbsafe-bench --test gate_it --locked -- --nocapture --test-threads=1
 
@@ -224,6 +231,7 @@ jobs:
           trap 'deploy/ci/stop-pg.sh 54341' EXIT
           cargo test -p pgb-clone-orchestrator --locked \
             --test dry_run_it --test apply_it --test revert_it --test apply_grant_it \
+            --test envelope_it --test identity_it \
             -- --nocapture --test-threads=1
 
       - name: IT — applyd guarded-apply + revert + socket wire (:54355)

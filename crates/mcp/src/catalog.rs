@@ -3,12 +3,15 @@
 //!
 //! This is the agent-facing contract. The names + shapes MIRROR the original
 //! non-Rust MCP server this Rust server replaces (EPIC #83) so a client sees the
-//! same surface regardless of which implementation is wired. The schemas are derived
-//! from the `pgb-applyd` wire params (`crates/applyd/src/protocol.rs`) and the prior
-//! `McpServer` call signatures — but NOTHING is wired to those engines yet (PR1
-//! is the skeleton; reads land in PR2, writes in PR3).
+//! same surface regardless of which implementation is wired. The schemas are
+//! derived from the `pgb-applyd` wire params (`crates/applyd/src/protocol.rs`) and
+//! the prior `McpServer` call signatures. ProductionRead advertises only the five
+//! read-side tools; write-capable postures additionally expose the four applyd-
+//! backed experimental write-lifecycle tools.
 
 use serde_json::{Map, Value, json};
+
+use pgb_policy::Posture;
 
 /// The exactly-nine MCP tool names (SPEC §4), in catalog order.
 ///
@@ -24,6 +27,16 @@ pub const TOOL_NAMES: [&str; 9] = [
     "apply_write",
     "request_elevation",
     "get_audit",
+];
+
+/// The write-lifecycle tools. These are never advertised in
+/// [`Posture::ProductionRead`] and a direct call is refused independently by the
+/// server dispatcher.
+pub const WRITE_TOOL_NAMES: [&str; 4] = [
+    "propose_write",
+    "dry_run",
+    "apply_write",
+    "request_elevation",
 ];
 
 /// A single tool's catalog entry: name + one-line purpose + JSON input schema.
@@ -55,12 +68,14 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "query",
-            description: "Run a read-only statement through the proxy (cost/byte budgeted).",
+            description: "Run a statement from the fail-closed read subset through the proxy (cost/row/byte/time budgeted). Base relations must be schema-qualified; functions must be explicitly pg_catalog-qualified and allowlisted; CTEs and custom types are refused.",
             input_schema: object_schema(
                 &[
                     (
                         "sql",
-                        string_prop("The read-only statement to execute through the proxy."),
+                        string_prop(
+                            "A statement from the supported read subset: schema-qualified base relations, explicit allowlisted pg_catalog functions, no CTEs or custom types.",
+                        ),
                     ),
                     (
                         "application_name",
@@ -72,11 +87,13 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "explain_plan",
-            description: "EXPLAIN (never ANALYZE) a statement through the proxy.",
+            description: "Plan-only EXPLAIN for a statement in the same fail-closed read subset (never ANALYZE).",
             input_schema: object_schema(
                 &[(
                     "sql",
-                    string_prop("The read-only statement to EXPLAIN (never EXPLAIN ANALYZE)."),
+                    string_prop(
+                        "A supported read-subset statement to EXPLAIN; never EXPLAIN ANALYZE.",
+                    ),
                 )],
                 &["sql"],
             ),
@@ -164,6 +181,23 @@ pub fn catalog() -> Vec<ToolSpec> {
     ]
 }
 
+/// Build the tool catalog permitted by `posture`.
+///
+/// Filtering the catalog is an agent-facing capability reduction, not the sole
+/// enforcement point: the dispatcher separately refuses direct write-tool calls
+/// in [`Posture::ProductionRead`].
+pub fn catalog_for_posture(posture: Posture) -> Vec<ToolSpec> {
+    catalog()
+        .into_iter()
+        .filter(|tool| posture.permits_write_tools() || !is_write_tool(tool.name))
+        .collect()
+}
+
+/// Return whether `name` identifies one of the write-lifecycle tools.
+pub fn is_write_tool(name: &str) -> bool {
+    WRITE_TOOL_NAMES.contains(&name)
+}
+
 /// A JSON-Schema `{type:"string", description}` property.
 fn string_prop(description: &str) -> Value {
     json!({ "type": "string", "description": description })
@@ -225,5 +259,36 @@ mod tests {
         let q = catalog().into_iter().find(|t| t.name == "query").unwrap();
         assert_eq!(q.input_schema["required"], json!(["sql"]));
         assert_eq!(q.input_schema["properties"]["sql"]["type"], json!("string"));
+    }
+
+    #[test]
+    fn production_read_catalog_contains_only_read_tools() {
+        let names = catalog_for_posture(Posture::ProductionRead)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            names,
+            vec![
+                "whoami",
+                "discover_schema",
+                "query",
+                "explain_plan",
+                "get_audit",
+            ]
+        );
+        assert!(names.iter().all(|name| !is_write_tool(name)));
+    }
+
+    #[test]
+    fn explicit_write_postures_retain_the_full_catalog() {
+        for posture in [Posture::ExperimentalWrite, Posture::Development] {
+            let names = catalog_for_posture(posture)
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect::<Vec<_>>();
+            assert_eq!(names, TOOL_NAMES, "{posture:?} retains write tools");
+        }
     }
 }

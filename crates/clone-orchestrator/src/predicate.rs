@@ -449,7 +449,7 @@ pub fn self_determined_predicate_reason(
     //     the subquery — e.g. `(SELECT max(id) …)` — instead of the subquery
     //     itself). The two checks together pin the row set to the immutable PK +
     //     literals.
-    let pk_bare = bare_name(&pk_col.to_lowercase());
+    let pk_bare = bare_name(pk_col);
     if let Some(reason) = classify_self_determined_expr(predicate, &pk_bare) {
         return Some(reason);
     }
@@ -506,7 +506,7 @@ pub fn self_determined_predicate_structural_reason(
         Some(None) | None => return Some(NotSelfDetermined::Unclassifiable),
         Some(Some(p)) => p,
     };
-    let pk_bare = bare_name(&pk_col.to_lowercase());
+    let pk_bare = bare_name(pk_col);
     classify_self_determined_expr(predicate, &pk_bare)
 }
 
@@ -696,7 +696,16 @@ fn classify_atom_only(e: &Expr, pk_bare: &str) -> Option<NotSelfDetermined> {
 
 /// `Some(NonPkColumn)` if `ident`'s bare name is not the PK column, else `None`.
 fn non_pk_column(ident: &Ident, pk_bare: &str) -> Option<NotSelfDetermined> {
-    if ident.value.to_lowercase() == pk_bare {
+    // PostgreSQL folds an unquoted identifier to lowercase, while a quoted
+    // identifier is case-sensitive. Compare against the exact catalog PK name;
+    // lowercasing both would confuse distinct columns such as `"UserID"` (PK)
+    // and `userid` (non-PK).
+    let resolved = if ident.quote_style.is_some() {
+        ident.value.clone()
+    } else {
+        ident.value.to_lowercase()
+    };
+    if resolved == pk_bare {
         None
     } else {
         Some(NotSelfDetermined::NonPkColumn {
@@ -1234,7 +1243,7 @@ mod tests {
 
     #[test]
     fn case_insensitive_pk_match() {
-        // The PK column name compare is case-insensitive.
+        // PostgreSQL folds an unquoted identifier before catalog lookup.
         assert_eq!(
             self_determined_predicate_reason(
                 "UPDATE t SET x=0 WHERE ID = 1",
@@ -1243,6 +1252,26 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn quoted_mixed_case_pk_match_is_exact() {
+        assert_eq!(
+            self_determined_predicate_reason(
+                "UPDATE t SET x=0 WHERE \"UserID\" = 1",
+                "UserID",
+                &mut immutable_world()
+            ),
+            None
+        );
+        assert!(matches!(
+            self_determined_predicate_reason(
+                "UPDATE t SET x=0 WHERE \"userid\" = 1",
+                "UserID",
+                &mut immutable_world()
+            ),
+            Some(NotSelfDetermined::NonPkColumn { .. })
+        ));
     }
 
     // --- REFUSE: non-PK column references (steerable mutable columns) ---------

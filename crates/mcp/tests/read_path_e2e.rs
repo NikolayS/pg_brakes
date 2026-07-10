@@ -36,6 +36,7 @@ use pgb_core::{Clock, SystemClock};
 use pgb_mcp::{AuditConfig, AuditReader, PgBrakesMcp, ProxyConfig, ProxyTransport, TlsMode};
 use pgb_policy::{RoleBudget, WindowBudget};
 use pgb_proxy::config::{BackendTarget, ProxyConfig as ProxyServerConfig, TlsConfig};
+use pgb_proxy::window::WindowMeter;
 use pgb_proxy::{Recorder, ThreadedSink, serve_connection};
 use rmcp::ServiceExt;
 use rmcp::model::CallToolRequestParams;
@@ -79,7 +80,8 @@ fn backend_host_port_db() -> (String, u16, String) {
 fn meta_dsn() -> String {
     let (host, port, db) = backend_host_port_db();
     format!(
-        "host={host} port={port} dbname={db} user=pgb_audit_writer password={AUDIT_WRITER_PASSWORD}"
+        "host={host} port={port} dbname={db} user=pgb_audit_writer \
+         password={AUDIT_WRITER_PASSWORD} sslmode=disable"
     )
 }
 
@@ -214,11 +216,16 @@ async fn spawn_proxy() -> (std::net::SocketAddr, Vec<u8>, TempPaths) {
             role: AGENT_USER.to_string(),
             password: AGENT_PASSWORD.to_string(),
         },
+        // The disposable local PostgreSQL fixture is an explicit development
+        // backend. Agent-facing proxy TLS remains enabled above.
+        backend_tls: None,
+        require_backend_recovery: false,
         agent_user: AGENT_USER.to_string(),
         agent_password: AGENT_PASSWORD.to_string(),
         policy_role: "analytics".to_string(),
         budget: generous_budget(),
         statement_timeout_ms: 30_000,
+        client_frame_timeout_ms: ProxyServerConfig::DEFAULT_CLIENT_FRAME_TIMEOUT_MS,
         search_path: ProxyServerConfig::DEFAULT_SEARCH_PATH.to_string(),
     });
 
@@ -235,6 +242,7 @@ async fn spawn_proxy() -> (std::net::SocketAddr, Vec<u8>, TempPaths) {
     let acceptor = Arc::new(tokio_rustls::TlsAcceptor::from(
         pgb_proxy::tls::server_config(&tls_cfg).unwrap(),
     ));
+    let role_window = Arc::new(Mutex::new(WindowMeter::for_window(&cfg.budget.per_window)));
 
     let mut id = 0u64;
     tokio::spawn(async move {
@@ -247,9 +255,10 @@ async fn spawn_proxy() -> (std::net::SocketAddr, Vec<u8>, TempPaths) {
             let cfg = cfg.clone();
             let acceptor = Some(acceptor.clone());
             let recorder = recorder.clone();
+            let role_window = role_window.clone();
             let sid = format!("mcp-e2e-conn-{id}");
             tokio::spawn(async move {
-                let _ = serve_connection(tcp, cfg, acceptor, recorder, sid).await;
+                let _ = serve_connection(tcp, cfg, acceptor, recorder, sid, role_window).await;
             });
         }
     });
@@ -326,9 +335,13 @@ async fn mcp_reads_traverse_the_live_proxy_and_the_explain_hole_stays_closed() {
     let server = build_server(addr, &cert_der);
     let client = connect_client(server).await;
 
-    // ---- 0. tools/list: all nine §4 tools ----
+    // ---- 0. tools/list: production-read omits the write lifecycle ----
     let tools = client.list_all_tools().await.expect("tools/list");
-    assert_eq!(tools.len(), 9, "the §4 catalog is nine tools");
+    assert_eq!(tools.len(), 5, "production-read exposes five read tools");
+    assert!(tools.iter().all(|tool| !matches!(
+        tool.name.as_ref(),
+        "propose_write" | "dry_run" | "apply_write" | "request_elevation"
+    )));
     eprintln!("[ok] tools/list → {} tools", tools.len());
 
     // ---- 1. query a GRANTED table → rows, bounded, THROUGH the proxy ----
@@ -391,7 +404,7 @@ async fn mcp_reads_traverse_the_live_proxy_and_the_explain_hole_stays_closed() {
     let still = call_sql(
         &client,
         "query",
-        "SELECT count(*)::int AS n FROM public.mcp_read_demo",
+        "SELECT pg_catalog.count(*)::int AS n FROM public.mcp_read_demo",
     )
     .await;
     assert_eq!(
@@ -426,7 +439,7 @@ async fn mcp_reads_traverse_the_live_proxy_and_the_explain_hole_stays_closed() {
     let victim_before = call_sql(
         &client,
         "query",
-        "SELECT count(*)::int AS n FROM public.mcp_explain_victim",
+        "SELECT pg_catalog.count(*)::int AS n FROM public.mcp_explain_victim",
     )
     .await;
     assert_eq!(victim_before["rows"][0]["n"], serde_json::json!(1));
@@ -445,7 +458,7 @@ async fn mcp_reads_traverse_the_live_proxy_and_the_explain_hole_stays_closed() {
     let victim_after = call_sql(
         &client,
         "query",
-        "SELECT count(*)::int AS n FROM public.mcp_explain_victim",
+        "SELECT pg_catalog.count(*)::int AS n FROM public.mcp_explain_victim",
     )
     .await;
     assert_eq!(
@@ -529,7 +542,7 @@ fn terminate_agent_backends() -> u64 {
     let mut admin = Client::connect(&admin_dsn(), NoTls).expect("admin connect (terminate)");
     let row = admin
         .query_one(
-            "SELECT count(*)::bigint AS n FROM (
+            "SELECT pg_catalog.count(*)::bigint AS n FROM (
                SELECT pg_terminate_backend(pid)
                FROM pg_stat_activity
                WHERE application_name = 'pgb_proxy'

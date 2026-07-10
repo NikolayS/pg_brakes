@@ -21,7 +21,7 @@ use pgb_audit::{PgSink, Sink};
 use crate::contract::BlockContract;
 
 /// Connection details for the SELECT-only `_meta` audit reader. Mirrors the
-/// `PGB_META_DSN` the deploy stack forwards to the agent process — which is the
+/// `PGB_MCP_META_READER_DSN` the deploy stack forwards to the agent process — which is the
 /// `pgb_audit_reader` reader DSN (a role that can `SELECT` the audit table but holds
 /// no write privilege, and is never the audited agent or the audit writer).
 #[derive(Debug, Clone)]
@@ -89,7 +89,7 @@ impl AuditReader {
                 "AUDIT_UNAVAILABLE",
                 format!("the `_meta` audit tail could not be read: {detail}"),
                 "the audit `_meta` DB may be unreachable or unconfigured; retry, \
-                 or check PGB_META_DSN / the reader role's SELECT grant",
+                 or check PGB_MCP_META_READER_DSN / the reader role's SELECT grant",
                 true,
             )),
             Err(join_err) => Err(BlockContract::new(
