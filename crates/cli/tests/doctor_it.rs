@@ -88,8 +88,14 @@ struct ThrowawayCluster {
 
 impl ThrowawayCluster {
     fn up() -> (Self, String) {
-        let port: u16 = 54363; // dedicated doctor IT port (never 5432)
-        let datadir = std::env::temp_dir().join(format!("pgb-doctor-it-{}", std::process::id()));
+        Self::up_at(54363, "primary")
+    }
+
+    fn up_at(port: u16, label: &str) -> (Self, String) {
+        let datadir = std::env::temp_dir().join(format!(
+            "pgb-doctor-it-{label}-{}-{port}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&datadir);
         std::fs::create_dir_all(&datadir).unwrap();
         let bin = pgbin();
@@ -157,14 +163,18 @@ fn run_doctor_with_mcp_reader(port: u16, mcp_reader_dsn: Option<&str>) -> (bool,
     run_doctor_with_options(port, mcp_reader_dsn, None)
 }
 
-fn run_doctor_with_replica_role(port: u16, replica_role: &str) -> (bool, String) {
-    run_doctor_with_options(port, None, Some(replica_role))
+fn run_doctor_with_replica(
+    primary_port: u16,
+    replica_port: u16,
+    replica_role: &str,
+) -> (bool, String) {
+    run_doctor_with_options(primary_port, None, Some((replica_port, replica_role)))
 }
 
 fn run_doctor_with_options(
     port: u16,
     mcp_reader_dsn: Option<&str>,
-    replica_role: Option<&str>,
+    replica: Option<(u16, &str)>,
 ) -> (bool, String) {
     // A minimal BYO policy.yaml pointing `primary:` at the throwaway cluster.
     let mut policy = format!(
@@ -172,9 +182,9 @@ fn run_doctor_with_options(
          max_rows: 1\n      per_window: {{ window_secs: 1, max_bytes: 1, max_rows: 1 }}\n\
          primary:\n  host: 127.0.0.1\n  port: {port}\n  database: postgres\n  role: pgb_agent\n"
     );
-    if let Some(role) = replica_role {
+    if let Some((replica_port, role)) = replica {
         policy.push_str(&format!(
-            "replica:\n  target:\n    host: 127.0.0.1\n    port: {port}\n    database: postgres\n    role: {role}\n"
+            "replica:\n  target:\n    host: 127.0.0.1\n    port: {replica_port}\n    database: postgres\n    role: {role}\n"
         ));
     }
     let policy_path =
@@ -233,6 +243,91 @@ fn doctor_fails_closed_then_passes_when_hardened() {
     );
     assert!(out.contains("PREFLIGHT PASSED"), "stdout:\n{out}");
     assert!(out.contains("primary_reachable"), "stdout:\n{out}");
+
+    // RED #0: PostgreSQL HBA `+role` entries apply to members of that role.
+    // Exercise the catalog-backed membership resolution with a broad group rule;
+    // the independent member-of-nothing WALL check also fails, while the HBA
+    // verdict must specifically become a warning instead of ignoring the rule.
+    admin
+        .batch_execute(
+            "create role doctor_hba_group nologin; \
+             grant doctor_hba_group to pgb_agent;",
+        )
+        .expect("create HBA membership fixture");
+    std::fs::write(
+        _cluster.datadir.join("pg_hba.conf"),
+        "host all +doctor_hba_group 0.0.0.0/0 trust\n\
+         host all all 127.0.0.1/32 trust\n",
+    )
+    .expect("install +role HBA fixture");
+    let reload = Command::new(format!("{}/pg_ctl", pgbin()))
+        .args(["-D", _cluster.datadir.to_str().unwrap(), "reload"])
+        .status()
+        .expect("reload +role HBA fixture");
+    assert!(reload.success(), "HBA reload must succeed");
+    let hba_users: Vec<Vec<String>> = admin
+        .query(
+            "select user_name from pg_hba_file_rules where error is null",
+            &[],
+        )
+        .expect("read +role HBA fixture")
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert!(
+        hba_users
+            .iter()
+            .flatten()
+            .any(|user| user == "+doctor_hba_group"),
+        "catalog must preserve the +role marker: {hba_users:?}"
+    );
+    let hba_memberships: Vec<String> = admin
+        .query(
+            "with recursive memberships(roleid) as ( \
+               select oid from pg_roles where rolname = 'pgb_agent' \
+               union \
+               select m.roleid from pg_auth_members m \
+               join memberships inherited on inherited.roleid = m.member) \
+             select r.rolname from memberships \
+             join pg_roles r on r.oid = memberships.roleid",
+            &[],
+        )
+        .expect("resolve HBA role memberships")
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert!(
+        hba_memberships
+            .iter()
+            .any(|role| role == "doctor_hba_group"),
+        "membership walk must include HBA group: {hba_memberships:?}"
+    );
+    let (passed, out) = run_doctor(_cluster.port);
+    assert!(!passed, "membership WALL must fail independently: {out}");
+    assert!(
+        out.contains("agent_member_of_nothing") && out.contains("FAIL"),
+        "stdout:\n{out}"
+    );
+    assert!(
+        out.contains("WARN (advisory)] hba_origin_restricted"),
+        "broad +role rule must apply to pgb_agent: {out}"
+    );
+    admin
+        .batch_execute(
+            "revoke doctor_hba_group from pgb_agent; \
+             drop role doctor_hba_group;",
+        )
+        .expect("reset HBA membership fixture");
+    std::fs::write(
+        _cluster.datadir.join("pg_hba.conf"),
+        "host all all 127.0.0.1/32 trust\n",
+    )
+    .expect("restore restricted HBA fixture");
+    let reload = Command::new(format!("{}/pg_ctl", pgbin()))
+        .args(["-D", _cluster.datadir.to_str().unwrap(), "reload"])
+        .status()
+        .expect("reload restricted HBA fixture");
+    assert!(reload.success(), "HBA restore must succeed");
 
     // RED #1: UN-harden the agent role (make it SUPERUSER). The doctor must now FAIL
     // CLOSED (non-zero exit) — a superuser agent is exactly what the WALL forbids.
@@ -376,6 +471,36 @@ fn doctor_fails_closed_then_passes_when_hardened() {
     admin
         .batch_execute("DROP TABLE public.doctor_it_column_writable;")
         .expect("reset column write surface");
+
+    // RED #5b: TRIGGER is a persistent behavior-changing grant, not ordinary
+    // row DML. Prove the agent can exercise it, then require the read-role WALL
+    // to reject the grant explicitly.
+    admin
+        .batch_execute(
+            "create table public.doctor_agent_trigger_victim (id int primary key); \
+             create function public.doctor_agent_trigger_fn() returns trigger \
+               language plpgsql as $$ begin return new; end $$; \
+             grant trigger on public.doctor_agent_trigger_victim to pgb_agent; \
+             grant execute on function public.doctor_agent_trigger_fn() to pgb_agent; \
+             set role pgb_agent; \
+             create trigger doctor_agent_trigger before update \
+               on public.doctor_agent_trigger_victim for each row \
+               execute function public.doctor_agent_trigger_fn(); \
+             reset role;",
+        )
+        .expect("exercise effective agent TRIGGER privilege");
+    let (passed, out) = run_doctor(_cluster.port);
+    assert!(!passed, "agent TRIGGER privilege must fail doctor: {out}");
+    assert!(out.contains("agent_no_write_grant") && out.contains("FAIL"));
+    admin
+        .batch_execute(
+            "drop trigger doctor_agent_trigger on public.doctor_agent_trigger_victim; \
+             revoke trigger on public.doctor_agent_trigger_victim from pgb_agent; \
+             revoke execute on function public.doctor_agent_trigger_fn() from pgb_agent; \
+             drop function public.doctor_agent_trigger_fn(); \
+             drop table public.doctor_agent_trigger_victim;",
+        )
+        .expect("reset agent trigger surface");
 
     // RED #6: a column-only SELECT grant on a view is still a readable semantic
     // surface. Prove this view can execute a SECURITY DEFINER side effect, then
@@ -539,23 +664,100 @@ fn doctor_fails_closed_then_passes_when_hardened() {
         .batch_execute("DROP TABLE public.doctor_collation_victim;")
         .unwrap();
 
-    // RED #12: hardening observed on the primary cannot attest a differently
-    // configured same-purpose role on the actual read endpoint. This fixture
-    // points the optional replica target at the same postmaster only to exercise
-    // endpoint-specific role inspection; the recovery-state check also fails,
-    // but the prefixed role result must independently name the superuser defect.
+    // RED #11b: TRIGGER is persistent DDL even when the applier owns neither
+    // the table nor function and has no schema CREATE. Exercise the grant before
+    // requiring the DML-only attestation to fail.
     admin
-        .batch_execute("CREATE ROLE doctor_replica_agent LOGIN SUPERUSER;")
-        .unwrap();
-    let (passed, out) = run_doctor_with_replica_role(_cluster.port, "doctor_replica_agent");
+        .batch_execute(
+            "create table public.doctor_trigger_victim (id int primary key); \
+             create function public.doctor_trigger_fn() returns trigger \
+               language plpgsql as $$ begin return new; end $$; \
+             grant trigger on public.doctor_trigger_victim to pgb_applier; \
+             grant execute on function public.doctor_trigger_fn() to pgb_applier; \
+             set role pgb_applier; \
+             create trigger doctor_applier_trigger before update \
+               on public.doctor_trigger_victim for each row \
+               execute function public.doctor_trigger_fn(); \
+             reset role;",
+        )
+        .expect("exercise effective applier TRIGGER privilege");
+    let trigger_exists: bool = admin
+        .query_one(
+            "select exists (select 1 from pg_trigger where tgname = 'doctor_applier_trigger')",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(
+        trigger_exists,
+        "applier really created a persistent trigger"
+    );
+    let (passed, out) = run_doctor(_cluster.port);
+    assert!(
+        !passed,
+        "effective TRIGGER privilege must fail doctor: {out}"
+    );
+    assert!(out.contains("applier_no_ddl") && out.contains("FAIL"));
+    admin
+        .batch_execute(
+            "drop trigger doctor_applier_trigger on public.doctor_trigger_victim; \
+             revoke trigger on public.doctor_trigger_victim from pgb_applier; \
+             revoke execute on function public.doctor_trigger_fn() from pgb_applier; \
+             drop function public.doctor_trigger_fn(); \
+             drop table public.doctor_trigger_victim;",
+        )
+        .expect("reset trigger DDL surface");
+
+    // RED #11c: system schemas are not exempt from no-DDL. A mistaken CREATE
+    // grant on pg_catalog lets the applier seed persistent overloads even when
+    // application schemas remain locked down.
+    admin
+        .batch_execute(
+            "grant create on schema pg_catalog to pgb_applier; \
+             set role pgb_applier; \
+             create function pg_catalog.doctor_applier_fn() returns int \
+               language sql as $$ select 1 $$; \
+             reset role;",
+        )
+        .expect("exercise pg_catalog CREATE privilege");
+    let (passed, out) = run_doctor(_cluster.port);
+    assert!(!passed, "pg_catalog CREATE must fail doctor: {out}");
+    assert!(out.contains("applier_no_ddl") && out.contains("FAIL"));
+    admin
+        .batch_execute(
+            "drop function pg_catalog.doctor_applier_fn(); \
+             revoke create on schema pg_catalog from pgb_applier;",
+        )
+        .expect("reset pg_catalog DDL surface");
+
+    // RED #12: primary catalog state cannot attest the actual read endpoint.
+    // Keep the primary pgb_agent hardened, then start a distinct postmaster whose
+    // same-named runtime role is superuser. A regression that queries the primary
+    // connection would see the safe role and miss this endpoint-specific defect.
+    let (replica_cluster, replica_admin_dsn) = ThrowawayCluster::up_at(54366, "replica");
+    let mut replica_admin =
+        Client::connect(&replica_admin_dsn, NoTls).expect("replica admin connect");
+    replica_admin
+        .batch_execute(&hardened_role_sql())
+        .expect("apply role hardening on replica endpoint");
+    replica_admin
+        .batch_execute(&public_lockdown_sql())
+        .expect("apply public lockdown on replica endpoint");
+    replica_admin
+        .batch_execute("alter role pgb_agent superuser;")
+        .expect("make only the replica-endpoint role unsafe");
+    let (passed, out) = run_doctor_with_replica(_cluster.port, replica_cluster.port, "pgb_agent");
     assert!(!passed, "replica runtime role must be checked: {out}");
     assert!(
-        out.contains("replica_doctor_replica_agent_not_superuser") && out.contains("FAIL"),
+        out.contains("replica_pgb_agent_not_superuser") && out.contains("FAIL"),
         "stdout:\n{out}"
     );
-    admin
-        .batch_execute("DROP ROLE doctor_replica_agent;")
-        .unwrap();
+    assert!(
+        out.contains("pgb_agent_not_superuser: `pgb_agent` is NOSUPERUSER"),
+        "the primary role must remain independently hardened: {out}"
+    );
+    drop(replica_admin);
+    drop(replica_cluster);
 
     // Install the canonical dedicated `_meta` schema and attest the exact
     // credential the MCP process receives. The migration itself removes PUBLIC
@@ -638,6 +840,86 @@ fn doctor_fails_closed_then_passes_when_hardened() {
     admin
         .batch_execute("REVOKE CREATE ON SCHEMA public FROM pgb_audit_reader;")
         .unwrap();
+
+    // RED #17b: system schemas are still persistent namespaces. An explicit
+    // CREATE grant on pg_catalog lets the hostile credential install code in
+    // the classifier's trusted namespace, so no schema may be excluded.
+    admin
+        .batch_execute(
+            "grant create on schema pg_catalog to pgb_audit_reader; \
+             set role pgb_audit_reader; \
+             create function pg_catalog.mcp_reader_catalog_probe() returns integer \
+               language sql as 'select 1'; \
+             reset role;",
+        )
+        .expect("exercise MCP reader pg_catalog CREATE");
+    let (passed, out) = run_doctor_with_mcp_reader(_cluster.port, Some(&reader_dsn));
+    assert!(!passed, "reader pg_catalog CREATE must fail closed: {out}");
+    assert!(out.contains("create_or_temp=true"), "stdout:\n{out}");
+    admin
+        .batch_execute(
+            "drop function pg_catalog.mcp_reader_catalog_probe(); \
+             revoke create on schema pg_catalog from pgb_audit_reader;",
+        )
+        .expect("reset MCP reader pg_catalog CREATE");
+
+    // RED #17c: TRIGGER can attach persistent behavior to the authoritative
+    // chain. Exercise the capability by installing an INSERT blocker and prove
+    // the writer is disrupted before requiring doctor to classify the grant as
+    // an audit-write capability.
+    admin
+        .batch_execute(
+            "grant trigger on pgb_audit.audit_log to pgb_audit_reader; \
+             grant execute on function pgb_audit.deny_mutation() to pgb_audit_reader; \
+             set role pgb_audit_reader; \
+             create trigger mcp_reader_block_audit_insert \
+               before insert on pgb_audit.audit_log for each row \
+               execute function pgb_audit.deny_mutation(); \
+             reset role;",
+        )
+        .expect("exercise MCP reader TRIGGER capability");
+    let disrupted = admin.batch_execute(
+        "set role pgb_audit_writer; \
+         insert into pgb_audit.audit_log (seq, prev_hash, record_hash, payload) \
+           values (999, 'x', 'y', '{}'); \
+         reset role;",
+    );
+    assert!(
+        disrupted.is_err(),
+        "hostile trigger must disrupt audit append"
+    );
+    let _ = admin.batch_execute("reset role");
+    let (passed, out) = run_doctor_with_mcp_reader(_cluster.port, Some(&reader_dsn));
+    assert!(!passed, "reader TRIGGER must fail closed: {out}");
+    assert!(out.contains("audit_write=true"), "stdout:\n{out}");
+    admin
+        .batch_execute(
+            "drop trigger mcp_reader_block_audit_insert on pgb_audit.audit_log; \
+             revoke trigger on pgb_audit.audit_log from pgb_audit_reader; \
+             revoke execute on function pgb_audit.deny_mutation() from pgb_audit_reader;",
+        )
+        .expect("reset MCP reader TRIGGER capability");
+
+    // RED #17d: REFERENCES is also persistent relation authority outside the
+    // exact audit-tail SELECT envelope.
+    admin
+        .batch_execute("grant references (seq) on pgb_audit.audit_log to pgb_audit_reader;")
+        .unwrap();
+    let (passed, out) = run_doctor_with_mcp_reader(_cluster.port, Some(&reader_dsn));
+    assert!(!passed, "reader REFERENCES must fail closed: {out}");
+    assert!(out.contains("audit_write=true"), "stdout:\n{out}");
+
+    // Re-applying the canonical migration is the supported drift correction:
+    // it must strip every accidental grant above and restore only schema USAGE
+    // plus audit-tail SELECT.
+    admin
+        .batch_execute("grant create on schema pg_catalog to pgb_audit_reader;")
+        .unwrap();
+    admin
+        .batch_execute(&audit_meta_sql())
+        .expect("reapply canonical MCP reader confinement");
+    let (passed, out) = run_doctor_with_mcp_reader(_cluster.port, Some(&reader_dsn));
+    assert!(passed, "migration reapply must restore confinement: {out}");
 
     // RED #18: SECURITY INVOKER is not a safety boundary—dblink-style/user code
     // can still create external effects with supplied credentials. Reject every

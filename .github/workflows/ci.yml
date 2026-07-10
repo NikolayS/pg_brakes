@@ -269,6 +269,12 @@ jobs:
       - name: Bring up the local-stack (primary :54321 WALL role + meta :54323 + replica :54322)
         run: deploy/local-stack.sh up
 
+      - name: IT — physical replica recovery attestor uses the live standby
+        run: |
+          cargo test -p pgb-proxy --lib --locked \
+            session::tests::real_replica_accepts_a_same_postmaster_recovery_attestor \
+            -- --exact --nocapture --test-threads=1
+
       - name: IT — proxy marquee/cutoff/TLS + read-gates against the WALL primary
         run: |
           set -Eeuo pipefail

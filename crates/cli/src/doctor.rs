@@ -11,7 +11,7 @@
 //!      predefined-role memberships), and no write grant anywhere (mirrors the
 //!      `deploy/test/wall_matrix.sh` role-attribute + member-of-nothing rows);
 //!   3. **`pgb_applier` DML-only** — NOT superuser, member-of-nothing, and has no
-//!      CREATE privilege on the application schema (it may DML rows but never DDL);
+//!      persistent ownership, CREATE, TRUNCATE, or TRIGGER surface anywhere;
 //!   4. **pg_hba origin restricted** — the agent role is permitted only from the
 //!      proxy host. Unknown/open evidence is blocking in production-read and
 //!      experimental-write, advisory only in explicit development posture;
@@ -29,6 +29,7 @@
 //! against a real hardened vs. un-hardened role.
 
 use std::fmt;
+use std::net::{IpAddr, Ipv6Addr};
 
 use pgb_policy::Posture;
 
@@ -199,6 +200,8 @@ pub struct EffectiveRelationPrivileges {
     pub table_delete: bool,
     /// TRUNCATE has no column-level form.
     pub table_truncate: bool,
+    /// TRIGGER permits attaching persistent trigger behavior to a relation.
+    pub table_trigger: bool,
     /// SELECT on at least one column.
     pub any_column_select: bool,
     /// INSERT on at least one column.
@@ -219,6 +222,7 @@ impl EffectiveRelationPrivileges {
             || self.table_update
             || self.table_delete
             || self.table_truncate
+            || self.table_trigger
             || self.any_column_insert
             || self.any_column_update
     }
@@ -339,7 +343,7 @@ pub fn check_agent_hardening(
         out.push(CheckResult::pass(
             "agent_no_write_grant",
             format!(
-                "`{role}` holds NO table- or column-level INSERT/UPDATE/DELETE/TRUNCATE grant on any user relation"
+                "`{role}` holds NO table- or column-level INSERT/UPDATE/DELETE/TRUNCATE/TRIGGER grant on any user relation"
             ),
         ));
     } else {
@@ -411,8 +415,9 @@ pub fn check_read_semantics(role: &str, unsafe_objects: &[String]) -> CheckResul
 }
 
 /// Verify the applier role is **DML-only**: NOT superuser, member-of-nothing, and
-/// holds NO CREATE privilege on the application schema (it may mutate rows via DML
-/// grants but can never DDL). Mirrors the `pgb_applier` (S5 #77) posture.
+/// holds no persistent object-creation, ownership, TRUNCATE, or TRIGGER surface
+/// anywhere in the database. It may mutate certified rows via DML grants but can
+/// never change persistent behavior. Mirrors the `pgb_applier` posture.
 pub fn check_applier_dml(
     role: &str,
     attrs: Option<RoleAttrs>,
@@ -450,13 +455,15 @@ pub fn check_applier_dml(
         out.push(CheckResult::fail(
             "applier_no_ddl",
             format!(
-                "`{role}` has effective persistent DDL, TRUNCATE, or object-ownership capability — the applier must be DML-only"
+                "`{role}` has effective persistent DDL, TRUNCATE, TRIGGER, or object-ownership capability — the applier must be DML-only"
             ),
         ));
     } else {
         out.push(CheckResult::pass(
             "applier_no_ddl",
-            format!("`{role}` has no effective persistent DDL, TRUNCATE, or object ownership"),
+            format!(
+                "`{role}` has no effective persistent DDL, TRUNCATE, TRIGGER, or object ownership"
+            ),
         ));
     }
     out
@@ -534,6 +541,7 @@ pub struct HbaRule {
 /// rules are excluded from the open-rule scan.
 pub fn check_hba_boundary(
     agent_role: &str,
+    hba_member_roles: &[String],
     rules: Option<&[HbaRule]>,
     posture: Posture,
     expected_proxy_cidr: Option<&str>,
@@ -565,20 +573,29 @@ pub fn check_hba_boundary(
         );
     }
     let agent = agent_role.to_ascii_lowercase();
+    let hba_member_roles: Vec<String> = hba_member_roles
+        .iter()
+        .map(|role| role.to_ascii_lowercase())
+        .collect();
     let applicable: Vec<&HbaRule> = rules
         .iter()
         .filter(|r| {
             (r.conn_type == "host" || r.conn_type == "hostssl" || r.conn_type == "hostnossl")
                 && !r.auth_method.eq_ignore_ascii_case("reject")
-                && r.user_name
-                    .iter()
-                    .any(|u| u == &agent || u.eq_ignore_ascii_case("all"))
+                && r.user_name.iter().any(|user| {
+                    let user = user.to_ascii_lowercase();
+                    user == agent
+                        || user == "all"
+                        || user.strip_prefix('+').is_some_and(|group| {
+                            group == agent || hba_member_roles.iter().any(|role| role == group)
+                        })
+                })
         })
         .collect();
     if !posture.requires_verified_preflight() {
         let restricted = !applicable
             .iter()
-            .any(|rule| matches!(rule.address.trim(), "0.0.0.0/0" | "::/0" | "::0/0" | "all"));
+            .any(|rule| hba_rule_matches_all_origins(rule));
         let status = if restricted {
             CheckStatus::Pass
         } else {
@@ -607,7 +624,7 @@ pub fn check_hba_boundary(
     let all_exact_and_strong = !applicable.is_empty()
         && applicable.iter().all(|rule| {
             rule.conn_type == "hostssl"
-                && rule.address.trim() == expected
+                && hba_rule_matches_exact_origin(rule, expected)
                 && rule.auth_method.eq_ignore_ascii_case("scram-sha-256")
         });
     if all_exact_and_strong {
@@ -624,6 +641,45 @@ pub fn check_hba_boundary(
                 "HBA rules reaching `{agent_role}` are not exclusively hostssl + SCRAM from exact proxy origin {expected}"
             ),
         )
+    }
+}
+
+fn hba_rule_matches_all_origins(rule: &HbaRule) -> bool {
+    if matches!(rule.address.trim(), "0.0.0.0/0" | "::/0" | "::0/0" | "all") {
+        return true;
+    }
+    matches!(
+        (rule.address.trim(), rule.netmask.trim()),
+        ("0.0.0.0", "0.0.0.0") | ("::", "::") | ("::0", "::0")
+    )
+}
+
+/// Match an exact HBA origin whether PostgreSQL reports CIDR text in
+/// `address` or splits the address and mask across both catalog columns.
+fn hba_rule_matches_exact_origin(rule: &HbaRule, expected: &str) -> bool {
+    if rule.address.trim() == expected {
+        return true;
+    }
+
+    let Some((expected_address, expected_prefix)) = expected.rsplit_once('/') else {
+        return false;
+    };
+    let Ok(expected_address) = expected_address.parse::<IpAddr>() else {
+        return false;
+    };
+    let Ok(rule_address) = rule.address.trim().parse::<IpAddr>() else {
+        return false;
+    };
+    if expected_address != rule_address {
+        return false;
+    }
+
+    match (expected_address, expected_prefix, rule.netmask.trim()) {
+        (IpAddr::V4(_), "32", "255.255.255.255") => true,
+        (IpAddr::V6(_), "128", netmask) => netmask
+            .parse::<Ipv6Addr>()
+            .is_ok_and(|mask| mask.octets().iter().all(|octet| *octet == u8::MAX)),
+        _ => false,
     }
 }
 
@@ -716,6 +772,17 @@ mod tests {
             .can_write()
         );
         assert!(!EffectiveRelationPrivileges::default().can_write());
+    }
+
+    #[test]
+    fn trigger_is_an_effective_persistent_write_surface() {
+        assert!(
+            EffectiveRelationPrivileges {
+                table_trigger: true,
+                ..Default::default()
+            }
+            .can_write()
+        );
     }
 
     #[test]
@@ -882,6 +949,7 @@ mod tests {
         let rules = vec![hba_rule("0.0.0.0/0", "scram-sha-256")];
         let c = check_hba_boundary(
             "pgb_agent",
+            &[],
             Some(&rules),
             Posture::ProductionRead,
             Some("10.0.0.5/32"),
@@ -900,7 +968,7 @@ mod tests {
             auth_method: "trust".to_string(),
             error: None,
         }];
-        let c = check_hba_boundary("pgb_agent", Some(&rules), Posture::Development, None);
+        let c = check_hba_boundary("pgb_agent", &[], Some(&rules), Posture::Development, None);
         assert_eq!(c.status, CheckStatus::Warn);
         assert!(!c.is_blocking(), "advisory: does not abort");
     }
@@ -910,6 +978,7 @@ mod tests {
         let rules = vec![hba_rule("10.0.0.5/32", "scram-sha-256")];
         let c = check_hba_boundary(
             "pgb_agent",
+            &[],
             Some(&rules),
             Posture::ProductionRead,
             Some("10.0.0.5/32"),
@@ -919,9 +988,58 @@ mod tests {
     }
 
     #[test]
+    fn hba_catalog_address_and_netmask_pass_exact_origin() {
+        let mut ipv4 = hba_rule("10.0.0.5", "scram-sha-256");
+        ipv4.netmask = "255.255.255.255".to_string();
+        assert_eq!(
+            check_hba_boundary(
+                "pgb_agent",
+                &[],
+                Some(&[ipv4]),
+                Posture::ProductionRead,
+                Some("10.0.0.5/32"),
+            )
+            .status,
+            CheckStatus::Pass
+        );
+
+        let mut ipv6 = hba_rule("2001:db8::5", "scram-sha-256");
+        ipv6.netmask = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".to_string();
+        assert_eq!(
+            check_hba_boundary(
+                "pgb_agent",
+                &[],
+                Some(&[ipv6]),
+                Posture::ProductionRead,
+                Some("2001:db8::5/128"),
+            )
+            .status,
+            CheckStatus::Pass
+        );
+    }
+
+    #[test]
+    fn hba_catalog_broad_netmask_cannot_pass_exact_origin() {
+        let mut rule = hba_rule("10.0.0.5", "scram-sha-256");
+        rule.netmask = "255.255.255.0".to_string();
+        assert_eq!(
+            check_hba_boundary(
+                "pgb_agent",
+                &[],
+                Some(&[rule]),
+                Posture::ProductionRead,
+                Some("10.0.0.5/32"),
+            )
+            .status,
+            CheckStatus::Fail
+        );
+    }
+
+    #[test]
     fn hba_unreadable_blocks_production_but_warns_development() {
         let c = check_hba_boundary(
             "pgb_agent",
+            &[],
             None,
             Posture::ProductionRead,
             Some("10.0.0.5/32"),
@@ -929,7 +1047,7 @@ mod tests {
         assert_eq!(c.status, CheckStatus::Fail);
         assert!(c.is_blocking());
 
-        let c = check_hba_boundary("pgb_agent", None, Posture::Development, None);
+        let c = check_hba_boundary("pgb_agent", &[], None, Posture::Development, None);
         assert_eq!(c.status, CheckStatus::Warn);
         assert!(!c.is_blocking());
     }
@@ -939,6 +1057,7 @@ mod tests {
         let rules = vec![hba_rule("0.0.0.0/0", "reject")];
         let c = check_hba_boundary(
             "pgb_agent",
+            &[],
             Some(&rules),
             Posture::ProductionRead,
             Some("10.0.0.5/32"),
@@ -956,11 +1075,43 @@ mod tests {
         rule.error = Some("invalid connection type".to_string());
         let c = check_hba_boundary(
             "pgb_agent",
+            &[],
             Some(&[rule]),
             Posture::ProductionRead,
             Some("10.0.0.5/32"),
         );
         assert_eq!(c.status, CheckStatus::Fail);
         assert!(c.is_blocking());
+    }
+
+    #[test]
+    fn hba_group_rule_for_runtime_role_is_applicable() {
+        let mut rule = hba_rule("0.0.0.0/0", "trust");
+        rule.conn_type = "host".to_string();
+        rule.user_name = vec!["+agent_login_group".to_string()];
+        let c = check_hba_boundary(
+            "pgb_agent",
+            &["agent_login_group".to_string()],
+            Some(&[rule]),
+            Posture::ProductionRead,
+            Some("10.0.0.5/32"),
+        );
+        assert_eq!(c.status, CheckStatus::Fail);
+        assert!(c.is_blocking());
+    }
+
+    #[test]
+    fn hba_group_rule_named_for_runtime_role_is_applicable_to_self() {
+        let mut rule = hba_rule("0.0.0.0/0", "trust");
+        rule.conn_type = "host".to_string();
+        rule.user_name = vec!["+pgb_agent".to_string()];
+        let c = check_hba_boundary(
+            "pgb_agent",
+            &[],
+            Some(&[rule]),
+            Posture::ProductionRead,
+            Some("10.0.0.5/32"),
+        );
+        assert_eq!(c.status, CheckStatus::Fail);
     }
 }

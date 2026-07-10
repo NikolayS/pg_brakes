@@ -69,7 +69,8 @@ case "$STATE_DIR" in
   /*) : ;;
   *) die "PGB_READ_ONLY_STATE_DIR must be an absolute path" ;;
 esac
-command -v psql >/dev/null || die "psql is required for authenticated TLS readiness"
+command -v pgbench >/dev/null \
+  || die "pgbench is required for authenticated extended-protocol TLS readiness"
 
 if [ "$DO_BUILD" = "1" ]; then
   log "building read-posture binaries"
@@ -227,7 +228,8 @@ while [ "$SECONDS" -lt "$READINESS_DEADLINE" ]; do
       || die "warden readiness marker does not match the tracked warden PID"
     WARDEN_READY=1
   fi
-  RESULT="$(env -i \
+  PROXY_QUERY_READY=0
+  if printf 'select 1;\n' | env -i \
       "${COMMON_ENV[@]}" \
       "PGHOST=$PGB_PROXY_TLS_SERVER_NAME" \
       "PGHOSTADDR=${PGB_PROXY_LISTEN%:*}" \
@@ -239,9 +241,11 @@ while [ "$SECONDS" -lt "$READINESS_DEADLINE" ]; do
       "PGSSLMODE=verify-full" \
       "PGSSLROOTCERT=$PGB_PROXY_TLS_CA" \
       "PGCONNECT_TIMEOUT=1" \
-      psql -X --no-psqlrc --set=ON_ERROR_STOP=1 --tuples-only --no-align \
-        --command 'SELECT 1' 2>"$READINESS_LOG")" || true
-  if [ "$RESULT" = "1" ] && [ "$WARDEN_READY" = "1" ]; then
+      pgbench --no-vacuum --protocol=extended --client=1 --transactions=1 \
+        --file=- --report-per-command >"$READINESS_LOG" 2>&1; then
+    PROXY_QUERY_READY=1
+  fi
+  if [ "$PROXY_QUERY_READY" = "1" ] && [ "$WARDEN_READY" = "1" ]; then
     READY=1
     break
   fi

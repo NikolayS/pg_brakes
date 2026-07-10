@@ -29,7 +29,7 @@ esac
 process_is_expected() {
   local pid="$1" name="$2" command expected
   command="$(ps -o command= -p "$pid" 2>/dev/null || true)"
-  expected="$REPO_ROOT/target/debug/$name"
+  expected="$REPO_ROOT/target/debug/pgb-$name"
   case "$command" in
     "$expected"|"$expected "*) return 0 ;;
     *) return 1 ;;

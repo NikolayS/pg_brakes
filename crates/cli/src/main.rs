@@ -137,7 +137,9 @@ fn main() -> ExitCode {
                  signed, expiring, single-use approval is sent to applyd.\n\
                  `doctor` reads PGB_POLICY_PATH (the BYO DSN targets) + PGB_DOCTOR_PASSWORD\n\
                  (the primary connect secret); env PGB_BACKEND_* override the policy target.\n\
-                 It optionally checks the `_meta` chain when PGB_META_DSN is set."
+                 Outside Development it requires PGB_META_DSN, PGB_AUDIT_SIGNING_KEY,\n\
+                 PGB_ANCHOR_PATH, and the exact SELECT-only PGB_MCP_META_READER_DSN\n\
+                 credential that will be given to MCP."
             );
             ExitCode::SUCCESS
         }
@@ -346,10 +348,14 @@ fn env_or(key: &str, default: &str) -> String {
 
 /// `pgb-cli doctor` — the **fail-closed BYO preflight** (SPEC §0.5). Resolves the
 /// `policy.yaml` DSN targets (env override > policy target > fail-closed), opens
-/// real connections, and runs the [`pgb_cli::doctor`] checks: primary (+ optional
-/// replica + `_meta`) reachable; `pgb_agent` WALL-hardened; `pgb_applier` DML-only;
-/// the pg_hba boundary (best-effort/advisory); and the `_meta` audit chain verifies
-/// (reusing the same `crates/audit` verify the daemons boot against).
+/// real connections, and runs the [`pgb_cli::doctor`] checks: primary (plus the
+/// required Production Read replica and `_meta`) reachable; `pgb_agent`
+/// WALL-hardened; `pgb_applier` within the DML-only envelope; readable pg_hba
+/// evidence; the exact MCP audit-reader credential; and the `_meta` audit chain
+/// (reusing the same `crates/audit` verification the daemons boot against).
+/// Missing, invalid, or visibly open HBA evidence is blocking outside Development;
+/// external firewall, egress-identity, and process-isolation evidence remains an
+/// operator responsibility.
 ///
 /// Returns `Ok(true)` iff every load-bearing check passed; `Ok(false)` on a failed
 /// check (the report is printed either way); `Err` if the preflight itself could
@@ -370,6 +376,9 @@ fn env_or(key: &str, default: &str) -> String {
 ///   * `PGB_META_DSN` (or policy `audit.target`) /
 ///     `PGB_AUDIT_SIGNING_KEY` / `PGB_ANCHOR_PATH` — audit verification evidence.
 ///     Missing evidence is blocking outside explicit `development` posture.
+///   * `PGB_MCP_META_READER_DSN` — the exact SELECT-only `_meta` credential given
+///     to MCP. Doctor proves that credential can read only the audit tail and
+///     cannot append, rewrite, own, create, escalate, or execute user code.
 fn doctor_connection_dsn(
     host: &str,
     port: u16,
@@ -718,6 +727,7 @@ fn doctor_role_checks(
                        coalesce(has_table_privilege($1, c.oid, 'UPDATE'), false), \
                        coalesce(has_table_privilege($1, c.oid, 'DELETE'), false), \
                        coalesce(has_table_privilege($1, c.oid, 'TRUNCATE'), false), \
+                       coalesce(has_table_privilege($1, c.oid, 'TRIGGER'), false), \
                        coalesce(has_any_column_privilege($1, c.oid, 'SELECT'), false), \
                        coalesce(has_any_column_privilege($1, c.oid, 'INSERT'), false), \
                        coalesce(has_any_column_privilege($1, c.oid, 'UPDATE'), false) \
@@ -736,9 +746,10 @@ fn doctor_role_checks(
                     table_update: row.get(2),
                     table_delete: row.get(3),
                     table_truncate: row.get(4),
-                    any_column_select: row.get(5),
-                    any_column_insert: row.get(6),
-                    any_column_update: row.get(7),
+                    table_trigger: row.get(5),
+                    any_column_select: row.get(6),
+                    any_column_insert: row.get(7),
+                    any_column_update: row.get(8),
                 })
                 .filter(|privileges| privileges.can_write())
                 .fold(0_i64, |count, _| count.saturating_add(1))
@@ -765,26 +776,19 @@ fn doctor_role_checks(
                     WHERE d.datname = current_database() AND r.rolname = $1)
                   OR EXISTS (
                     SELECT 1 FROM pg_namespace n
-                    WHERE n.nspname NOT IN ('pg_catalog','information_schema')
-                      AND n.nspname !~ '^pg_(toast|temp)'
-                      AND (n.nspowner = (SELECT oid FROM pg_roles WHERE rolname = $1)
+                    WHERE (n.nspowner = (SELECT oid FROM pg_roles WHERE rolname = $1)
                         OR has_schema_privilege($1, n.oid, 'CREATE')))
                   OR EXISTS (
                     SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-                    WHERE n.nspname NOT IN ('pg_catalog','information_schema')
-                      AND n.nspname !~ '^pg_(toast|temp)'
-                      AND (c.relowner = (SELECT oid FROM pg_roles WHERE rolname = $1)
-                        OR has_table_privilege($1, c.oid, 'TRUNCATE')))
+                    WHERE (c.relowner = (SELECT oid FROM pg_roles WHERE rolname = $1)
+                        OR has_table_privilege($1, c.oid, 'TRUNCATE')
+                        OR has_table_privilege($1, c.oid, 'TRIGGER')))
                   OR EXISTS (
                     SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-                    WHERE n.nspname NOT IN ('pg_catalog','information_schema')
-                      AND n.nspname !~ '^pg_(toast|temp)'
-                      AND p.proowner = (SELECT oid FROM pg_roles WHERE rolname = $1))
+                    WHERE p.proowner = (SELECT oid FROM pg_roles WHERE rolname = $1))
                   OR EXISTS (
                     SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
-                    WHERE n.nspname NOT IN ('pg_catalog','information_schema')
-                      AND n.nspname !~ '^pg_(toast|temp)'
-                      AND t.typowner = (SELECT oid FROM pg_roles WHERE rolname = $1))
+                    WHERE t.typowner = (SELECT oid FROM pg_roles WHERE rolname = $1))
                   OR EXISTS (SELECT 1 FROM pg_collation o
                              WHERE o.collowner = (SELECT oid FROM pg_roles WHERE rolname = $1))
                   OR EXISTS (SELECT 1 FROM pg_conversion o
@@ -1009,19 +1013,28 @@ fn doctor_meta_reader_check(posture: Posture) -> CheckResult {
                  OR coalesce(has_any_column_privilege(current_user, 'pgb_audit.audit_log', 'INSERT'), false)
                  OR coalesce(has_any_column_privilege(current_user, 'pgb_audit.audit_log', 'UPDATE'), false)
                  OR coalesce(has_table_privilege(current_user, 'pgb_audit.audit_log', 'DELETE'), false)
-                 OR coalesce(has_table_privilege(current_user, 'pgb_audit.audit_log', 'TRUNCATE'), false),
+                 OR coalesce(has_table_privilege(current_user, 'pgb_audit.audit_log', 'TRUNCATE'), false)
+                 OR coalesce(has_table_privilege(current_user, 'pgb_audit.audit_log', 'TRIGGER'), false)
+                 OR coalesce(has_table_privilege(current_user, 'pgb_audit.audit_log', 'REFERENCES'), false)
+                 OR coalesce(has_any_column_privilege(current_user, 'pgb_audit.audit_log', 'REFERENCES'), false),
                coalesce(has_table_privilege(current_user, 'pgb_audit.write_recovery', 'INSERT'), false)
                  OR coalesce(has_table_privilege(current_user, 'pgb_audit.write_recovery', 'UPDATE'), false)
                  OR coalesce(has_any_column_privilege(current_user, 'pgb_audit.write_recovery', 'INSERT'), false)
                  OR coalesce(has_any_column_privilege(current_user, 'pgb_audit.write_recovery', 'UPDATE'), false)
                  OR coalesce(has_table_privilege(current_user, 'pgb_audit.write_recovery', 'DELETE'), false)
-                 OR coalesce(has_table_privilege(current_user, 'pgb_audit.write_recovery', 'TRUNCATE'), false),
+                 OR coalesce(has_table_privilege(current_user, 'pgb_audit.write_recovery', 'TRUNCATE'), false)
+                 OR coalesce(has_table_privilege(current_user, 'pgb_audit.write_recovery', 'TRIGGER'), false)
+                 OR coalesce(has_table_privilege(current_user, 'pgb_audit.write_recovery', 'REFERENCES'), false)
+                 OR coalesce(has_any_column_privilege(current_user, 'pgb_audit.write_recovery', 'REFERENCES'), false),
                coalesce(has_table_privilege(current_user, 'pgb_audit.write_revert_approval', 'INSERT'), false)
                  OR coalesce(has_table_privilege(current_user, 'pgb_audit.write_revert_approval', 'UPDATE'), false)
                  OR coalesce(has_any_column_privilege(current_user, 'pgb_audit.write_revert_approval', 'INSERT'), false)
                  OR coalesce(has_any_column_privilege(current_user, 'pgb_audit.write_revert_approval', 'UPDATE'), false)
                  OR coalesce(has_table_privilege(current_user, 'pgb_audit.write_revert_approval', 'DELETE'), false)
-                 OR coalesce(has_table_privilege(current_user, 'pgb_audit.write_revert_approval', 'TRUNCATE'), false),
+                 OR coalesce(has_table_privilege(current_user, 'pgb_audit.write_revert_approval', 'TRUNCATE'), false)
+                 OR coalesce(has_table_privilege(current_user, 'pgb_audit.write_revert_approval', 'TRIGGER'), false)
+                 OR coalesce(has_table_privilege(current_user, 'pgb_audit.write_revert_approval', 'REFERENCES'), false)
+                 OR coalesce(has_any_column_privilege(current_user, 'pgb_audit.write_revert_approval', 'REFERENCES'), false),
                EXISTS (SELECT 1 FROM pg_namespace n WHERE n.nspname = 'pgb_audit' AND n.nspowner = r.oid),
                EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
                        WHERE n.nspname = 'pgb_audit' AND c.relowner = r.oid),
@@ -1037,9 +1050,7 @@ fn doctor_meta_reader_check(posture: Posture) -> CheckResult {
                  OR coalesce(has_database_privilege(current_user, current_database(), 'TEMPORARY'), false)
                  OR EXISTS (
                    SELECT 1 FROM pg_namespace n
-                   WHERE n.nspname NOT IN ('pg_catalog','information_schema')
-                     AND n.nspname !~ '^pg_(toast|temp)'
-                     AND has_schema_privilege(current_user, n.oid, 'CREATE')),
+                   WHERE has_schema_privilege(current_user, n.oid, 'CREATE')),
                EXISTS (
                  SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
                  WHERE p.oid >= 16384
@@ -1118,12 +1129,31 @@ fn doctor_hba_check(client: &mut Client, agent_role: &str, posture: Posture) -> 
                 })
                 .collect()
         });
+    // `+role` HBA entries match direct and indirect members. Walk the same
+    // membership graph PostgreSQL uses so a group entry cannot disappear
+    // from the origin proof. The separate WALL check still requires the runtime
+    // role to be a member of nothing; this query makes HBA evidence independently
+    // accurate and recognizes the role's self-membership.
+    let hba_member_roles: Option<Vec<String>> = client
+        .query(
+            "WITH RECURSIVE memberships(roleid) AS ( \
+               SELECT oid FROM pg_roles WHERE rolname = $1 \
+               UNION \
+               SELECT m.roleid FROM pg_auth_members m \
+               JOIN memberships inherited ON inherited.roleid = m.member) \
+             SELECT r.rolname FROM memberships \
+             JOIN pg_roles r ON r.oid = memberships.roleid",
+            &[&agent_role],
+        )
+        .ok()
+        .map(|rows| rows.into_iter().map(|row| row.get(0)).collect());
     let expected_proxy_cidr = std::env::var("PGB_PROXY_SOURCE_CIDR")
         .ok()
         .filter(|value| !value.trim().is_empty());
     check_hba_boundary(
         agent_role,
-        rules.as_deref(),
+        hba_member_roles.as_deref().unwrap_or_default(),
+        rules.filter(|_| hba_member_roles.is_some()).as_deref(),
         posture,
         expected_proxy_cidr.as_deref(),
     )

@@ -1,14 +1,16 @@
 # Layer 0 — the mandatory network boundary (network-policy companion)
 
-> Source of truth: `docs/spec/SPEC.md` (v0.8) §3 (layer 0), §4 ("Network/roles — do
-> FIRST"), §5. `docs/spec/decisions.md`: *"Mandatory network boundary — agent role
-> reaches Postgres ONLY via the proxy host (pg_hba + network) … direct-to-DB bypass
-> otherwise defeats all enforcement + audit. This is now a BLOCKING prerequisite,
-> tested."* Issue #5.
+> Current authority: [`capabilities.json`](../../capabilities.json),
+> [`ADR-0001`](../../docs/adr/0001-v0-1-safety-postures.md), and
+> [`KNOWN_BYPASSES.md`](../../KNOWN_BYPASSES.md). The files under `docs/spec/` are
+> frozen historical design records.
 
-`pg_hba.conf` is the **in-database** half of the boundary. A complete deployment pairs it
-with a **network-layer** control so the two fail closed independently (defense in depth):
-neither alone is the whole boundary.
+`pg_hba.conf` is the **in-database** half of the boundary. A qualifying deployment
+pairs it with an independently verified **network-layer** control. Neither alone
+establishes a proxy-process-only path: another process can share an allowed host,
+pod, node, NAT, or egress identity. Doctor inspects readable HBA evidence, but it
+cannot prove the external firewall, network policy, egress identity, or process
+isolation.
 
 ## 1. In-database half — `pg_hba.conf` (this directory)
 

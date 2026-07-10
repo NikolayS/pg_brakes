@@ -305,7 +305,12 @@ fn prove_nonzero_replay_lag(primary: &mut Client, primary_dsn: &str) {
     let observed = source
         .observe()
         .expect("warden must measure replay lag on a live standby");
-    assert_eq!(observed.replication_lag_bytes, expected_lag);
+    assert!(
+        observed.replication_lag_bytes >= expected_lag,
+        "replay is paused, so the adapter's later lag sample must not shrink: \
+         independent={expected_lag}, adapter={}",
+        observed.replication_lag_bytes
+    );
     assert!(observed.replication_lag_bytes > 0);
     eprintln!(
         "[warden-it] measured live standby replay backlog={} bytes",

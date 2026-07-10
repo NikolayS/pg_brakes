@@ -1,9 +1,12 @@
 # CLAUDE.md — engineering principles for pg_brakes
 
 Concise operating rules for everyone (humans and agents) building this repo.
-The authoritative **product** spec is [`docs/spec/SPEC.md`](docs/spec/SPEC.md)
-(v0.8, build-frozen); the **why** is in [`docs/spec/decisions.md`](docs/spec/decisions.md).
-The **process** spec lives in GitHub issue #1.
+Current product claims are governed by [`capabilities.json`](capabilities.json),
+[`ADR-0001`](docs/adr/0001-v0-1-safety-postures.md), and
+[`CONTEXT.md`](CONTEXT.md). The files under [`docs/spec/`](docs/spec/) are frozen
+historical design records; they are useful background, but they do not describe
+the current supported envelope where the current sources supersede them. The
+**process** spec lives in GitHub issue #1 and this file.
 
 ---
 
@@ -16,27 +19,20 @@ The **process** spec lives in GitHub issue #1.
 
 ## 2. Engineering posture: deterministic floor + fail-closed
 
-- The **deterministic floor** is the safety guarantee — native-role WALL, cost/byte
-  budgets, timeouts, bounded-&-reversible writes (SPEC §3). No model is in that path.
-- **Fail closed:** absence of signal means least privilege; on any doubt, deny/abort.
-  The deterministic floor on an **approved write** is carried by three orthogonal
-  pins (EPIC #91 — the exact-PK-set checksum is **removed**, founder decision):
-  - **bounded (magnitude):** the human-approved absolute **`WriteCap`** (`max_rows` +
-    `max_wal_bytes`, enforced inside the apply txn from the `pg_stat_xact_*` row
-    deltas + a WAL-byte measure → `CapExceeded` abort) **plus** the `pg_stat_xact_*`
-    **reconciliation** (the *relative* per-op-channel effect check) and the
-    `statement_timeout` budget;
-  - **reversible:** the apply-time pre-image capture (`FOR UPDATE`+`RETURNING`) + the
-    row/column coverage guards (a write that cannot be certifiably undone aborts);
-  - **authorization:** the signed §14.3 **binding** (statement + params + role +
-    session + proposal + dry-run LSN + **cap** + single-use nonce + expiry) **plus**
-    the **self-determined-predicate gate** (the grant-bound WHERE may reference only
-    the immutable PK + literals, so the approved `statement_text` itself pins the row
-    *identity* — `UPDATE … FROM` / `DELETE … USING` join-correlation is refused).
-  The exact-PK-set checksum that used to pin row identity is **gone**: identity is now
-  foreclosed structurally by the predicate gate, and magnitude by the cap — added in
-  the **same** change that dropped the checksum, so absolute magnitude is never
-  unpinned (net tighten-only).
+- The **deterministic floor** is the safety guarantee: native-role WALL, the
+  proxy's Recognized Read Subset and budgets, timeouts, and posture-specific
+  write refusal or certification. No model is in that path.
+- **Fail closed:** absence of required signal means least privilege; on doubt,
+  deny or abort. Production Read disables write tools. Experimental Write is
+  non-production and accepts only the tiny Certified Write Envelope in ADR-0001:
+  one schema-qualified ordinary table, `UPDATE` or `DELETE`, exact equality on
+  its catalog-discovered sole `int4` primary key or a non-empty literal key list,
+  literal assignments, no primary-key update, no triggers or other excluded
+  relation semantics, and full-row pre-images. Rehearsal records the exact key
+  set on a checked-distinct operator-provisioned target; signed, expiring,
+  single-use approval binds it; apply and revert revalidate catalog identity,
+  exact cardinality, and after-image state. Unsupported or uncertain shapes are
+  refused before candidate SQL executes.
 - The LLM risk-gate is **tighten-only** — it can block/hold/escalate but can **never
   loosen** below the floor. In the MVP the `RiskEngine` is a stub returning `Allow`
   and intent tiers T0–T2 are captured/logged only (SPEC §15.1).
@@ -108,8 +104,9 @@ The **process** spec lives in GitHub issue #1.
 
 [pgDog](https://github.com/pgdogdev/pgdog) is **AGPL**. You may **study its approach
 for inspiration**, but you must **NEVER copy its code** — not a line, not a snippet.
-Everything here is a **clean-room** implementation. When in doubt, don't look; design
-from the SPEC.
+Everything here is a **clean-room** implementation. When in doubt, don't look;
+design from the current ADR, capability registry, and upstream Postgres
+documentation.
 
 ## 7. Local CI commands — run ALL of these green before pushing
 
@@ -128,10 +125,11 @@ Toolchain is pinned by `rust-toolchain.toml` (Rust **1.90.0**, edition 2024).
 
 ## 8. Where things live
 
-- **Product spec:** `docs/spec/SPEC.md` (v0.8) — build exactly to it; do not edit it
-  in feature PRs.
-- **Decisions / rationale:** `docs/spec/decisions.md`.
-- **Intentional deviations:** record in `docs/spec/SPEC.amendments.md` with rationale.
+- **Current product claims:** `capabilities.json`, ADR-0001, and `CONTEXT.md`.
+- **Frozen historical design:** `docs/spec/`; do not silently present it as
+  current implementation status or edit it in feature PRs.
+- **Current decisions / rationale:** `docs/adr/`; record new product-envelope
+  changes there and update the capability registry in the same change.
 - **Crates:** `crates/{proxy,warden,core,policy,clone-orchestrator,pgwire,audit,cli,mcp,applyd}`.
 - **MCP server (Rust):** `crates/mcp`, binary **`pgb-mcp`** (the one and only deployable
   MCP server — EPIC #83). **Deploy/dev-stack:** `deploy/`. **Protocols:** `proto/`.

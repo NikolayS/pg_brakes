@@ -5,7 +5,12 @@
 //! JSON-RPC 2.0** (one request object per line, one response object per line). It
 //! owns the propose→dry_run→request_elevation→approve→apply lifecycle over the §4
 //! grant-gated apply floor, with a resident PG18 `Client` for applies and the
-//! shared, anchored `_meta` audit chain.
+//! shared, hash-chained `_meta` audit log. Its file/HMAC head anchor is a
+//! deletable Development Anchor, not a production WORM or independent-custody
+//! anchor. Final apply/revert audit records are appended after the primary
+//! transaction in a separate `_meta` transaction; durable pre-commit
+//! recovery/attempt state is the reconciliation source if the final append is
+//! absent or ambiguous.
 //!
 //! Environment (mirrors `crates/proxy/src/main.rs`'s audit/env wiring):
 //! - `PGB_APPLYD_SOCKET` — the Unix-socket path (default
@@ -27,7 +32,8 @@
 //!   level under the application-layer §4 apply floor; running applyd as superuser
 //!   is discouraged. The password is the only required secret (no literal default).
 //! - `PGB_META_DSN` / `PGB_AUDIT_SIGNING_KEY` / `PGB_ANCHOR_PATH` /
-//!   `PGB_ANCHOR_INTERVAL_MS` — the shared `_meta` audit chain (same as the proxy).
+//!   `PGB_ANCHOR_INTERVAL_MS` — the shared `_meta` audit chain and local
+//!   Development Anchor (same as the proxy).
 //! - `PGB_REHEARSAL_DSN` — an operator-provisioned rehearsal connection.
 //!   Mandatory in `experimental-write`; the daemon proves it reaches a different
 //!   running PostgreSQL postmaster using `pg_control_system()` plus postmaster
@@ -201,7 +207,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The apply-time trust root (the approver's verifying key).
     let verifying_key = parse_pubkey(&env_secret("PGB_APPROVER_PUBKEY")?)?;
 
-    // The shared, anchored `_meta` audit chain (mirror the proxy boot sequence).
+    // The shared `_meta` audit chain and local Development Anchor (mirror the
+    // proxy boot sequence). The file/HMAC anchor is deletable and can be
+    // re-baselined; it is not a Production Anchor Adapter.
     let meta_dsn = env_secret("PGB_META_DSN")?;
     validate_pg_transport(&meta_dsn, policy.posture, allow_dev_plaintext)?;
     let signing_key = env_secret("PGB_AUDIT_SIGNING_KEY")?;
@@ -229,7 +237,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("audit startup verification failed — refusing to start: {e}"))?;
     eprintln!(
         "pgb-applyd: audit `_meta` chain verified on startup (anchor role: {anchor_role:?}, \
-         anchor {anchor_path})"
+         local Development Anchor {anchor_path})"
     );
     let sink = SharedSink::from_arc(boot.sink_arc());
 

@@ -1,21 +1,25 @@
 # `proto/` — wire/IPC protocol definitions (placeholder)
 
-This directory will hold the protocol/IDL definitions for pg_brakes once the
-internal protocols solidify, per `docs/spec/SPEC.md` §3.
+This directory is an intentional placeholder for protocol/IDL definitions that
+may be introduced when a current ADR and consuming implementation require them.
+Nothing in this directory is built or deployed in v0.1.
 
 ## What lands here later
 
-- The **warden ↔ proxy** authenticated circuit-breaker protocol (SPEC §3 layer 2,
-  §4: "breaker state authenticated").
-- The **MCP ↔ core** proposal/ticket contract surfaces that are not better
-  expressed in the TS MCP server (SPEC §4).
+- A future **warden ↔ proxy** authenticated circuit-breaker protocol. The current
+  proxy does not consume warden breaker state.
+- Cross-process proposal/ticket contracts that need a language-neutral schema.
+  The current agent-facing MCP server is the native Rust `pgb-mcp`.
 - Any cross-process message schemas (e.g. audit anchoring hand-off) that need a
   language-neutral definition.
 
 ## What is intentionally NOT here yet
 
-Nothing is generated or built from `proto/` in S0. IDL is added incrementally as
-each protocol is designed and red/green-tested — we do not speculatively define
-schemas before the consuming code exists.
+Nothing is generated or built from `proto/`. IDL is added incrementally as each
+protocol is designed and red/green-tested; schemas are not defined before a
+consumer exists.
 
-> Source of truth: `docs/spec/SPEC.md` (v0.8). License: Apache-2.0.
+> Current authority: [`capabilities.json`](../capabilities.json) and
+> [`ADR-0001`](../docs/adr/0001-v0-1-safety-postures.md). Files under
+> [`docs/spec/`](../docs/spec/) are frozen historical design records. License:
+> Apache-2.0.

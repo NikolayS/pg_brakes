@@ -181,6 +181,7 @@ PGB_REPLICA_DOCTOR_PASSWORD=… \
 PGB_PROXY_SOURCE_CIDR=10.0.0.5/32 \
 PGB_PG_ROOT_CERT=/etc/pgb/control-plane-ca.pem \
 PGB_META_DSN='host=AUDIT_HOST dbname=AUDIT_DB user=pgb_audit_writer password=…' \
+PGB_MCP_META_READER_DSN='host=AUDIT_HOST dbname=AUDIT_DB user=pgb_audit_reader password=…' \
 PGB_AUDIT_SIGNING_KEY=… \
 PGB_ANCHOR_PATH=/var/lib/pgb/anchor.heads \
   cargo run -p pgb-cli -- doctor

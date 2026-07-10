@@ -39,7 +39,7 @@
       "name": "Least-privilege WALL roles",
       "maturity": "implemented",
       "postures": ["production-read", "experimental-write", "development"],
-      "summary": "Agent-scoped role hardening, explicit read grants, and a separate applier role whose effective table/column write grants, WALL attributes, CREATE/TRUNCATE privileges, memberships, and ownership across persistent owner-bearing catalogs are rejected unless they fit the DML-only envelope. Replica role checks run against the actual configured read endpoint.",
+      "summary": "Agent-scoped role hardening, explicit read grants, and a separate applier role whose effective table/column write grants, WALL attributes, CREATE/TRUNCATE/TRIGGER privileges, memberships, and ownership across persistent owner-bearing catalogs are rejected unless they fit the DML-only envelope. Replica role checks run against the actual configured read endpoint.",
       "limitations": ["The shared-database default deliberately leaves PUBLIC privileges unchanged; the proxy-origin requirement remains load-bearing.", "Doctor evidence is point-in-time and must be rerun after role, ownership, grant, replica, or schema changes."],
       "evidence": ["deploy/sql/10_hardened_role.sql", "deploy/test/wall_matrix.sh", "crates/cli/src/main.rs", "crates/cli/tests/doctor_it.rs"]
     },
@@ -286,6 +286,7 @@
   },
   "claim_policy": {
     "active_docs": [
+      "CLAUDE.md",
       "README.md",
       "CONTEXT.md",
       "docs/README.md",
@@ -300,6 +301,7 @@
       "KNOWN_BYPASSES.md",
       "KNOWN_DANGERS.md",
       "deploy/README.md",
+      "deploy/hba/NETWORK-POLICY.md",
       "deploy/marquee.sh",
       "deploy/read-only-up.sh",
       "deploy/read-only-down.sh",
@@ -307,7 +309,17 @@
       "deploy/proxy.env.example",
       "deploy/applyd.env.example",
       "deploy/warden.env.example",
+      "deploy/sql/10_hardened_role.sql",
+      "deploy/init/10_hardened_role.sql",
+      "fuzz/README.md",
+      "proto/README.md",
+      "crates/audit/sql/10_audit_meta.sql",
+      "crates/applyd/src/main.rs",
+      "crates/cli/src/main.rs",
+      "crates/mcp/src/bin/pgb_mcp.rs",
       "crates/policy/policy.example.yaml",
+      "crates/proxy/src/main.rs",
+      "crates/warden/src/main.rs",
       "scripts/build-site.sh"
     ],
     "historical_docs": [
@@ -315,7 +327,8 @@
       "docs/spec/SPEC.amendments.md",
       "docs/spec/decisions.md",
       "docs/spec/brief.md",
-      "docs/spec/brief.html"
+      "docs/spec/brief.html",
+      "docs/spec/fidelity-spike-report.md"
     ],
     "published_historical_docs": [
       "docs/spec/SPEC.md",
@@ -324,6 +337,12 @@
       "docs/spec/brief.html"
     ],
     "required_active_phrases": {
+      "CLAUDE.md": [
+        "Current product claims are governed",
+        "they are useful background",
+        "Production Read disables write tools",
+        "tiny Certified Write Envelope"
+      ],
       "README.md": [
         "fail-closed writes for explicitly certified PostgreSQL shapes",
         "bounded disclosure, not zero disclosure",
@@ -344,7 +363,14 @@
       "scripts/build-site.sh": [
         "docs/index.html",
         "site/index.html",
-        "site/historical/brief.html"
+        "site/historical/brief.html",
+        "copy_markdown_for_pages",
+        "https://github.com/${REPOSITORY}/blob/${REVISION}",
+        "Pages link audit passed"
+      ],
+      "deploy/hba/NETWORK-POLICY.md": [
+        "Doctor inspects readable HBA evidence",
+        "cannot prove the external firewall"
       ],
       "deploy/read-only-up.sh": [
         "repository does not itself",
@@ -369,7 +395,51 @@
         "PGB_MAX_CONNECTIONS=128"
       ],
       "deploy/applyd.env.example": [
-        "applyd does not consume PGB_POLICY_ROLE"
+        "applyd does not consume PGB_POLICY_ROLE",
+        "not atomically",
+        "DEVELOPMENT ANCHOR ONLY"
+      ],
+      "deploy/sql/10_hardened_role.sql": [
+        "Role creation, attributes, memberships, and ALTER ROLE SET",
+        "Doctor performs that point-in-time catalog",
+        "ProxyConfig::DEFAULT_SEARCH_PATH is exactly"
+      ],
+      "deploy/init/10_hardened_role.sql": [
+        "Role creation, attributes, memberships, and ALTER ROLE SET",
+        "Doctor performs that point-in-time catalog",
+        "ProxyConfig::DEFAULT_SEARCH_PATH is exactly"
+      ],
+      "fuzz/README.md": [
+        "one scoped parser invariant",
+        "does not establish Postgres-native catalog resolution"
+      ],
+      "proto/README.md": [
+        "intentional placeholder",
+        "current agent-facing MCP server is the native Rust"
+      ],
+      "KNOWN_BYPASSES.md": [
+        "Record-population and",
+        "jsonb_to_recordset",
+        "custom_cast_and_generic_type_literal_are_not_read"
+      ],
+      "crates/applyd/src/main.rs": [
+        "deletable Development Anchor",
+        "separate `_meta` transaction"
+      ],
+      "crates/cli/src/main.rs": [
+        "exact SELECT-only PGB_MCP_META_READER_DSN",
+        "Missing, invalid, or visibly open HBA evidence is blocking outside Development"
+      ],
+      "crates/mcp/src/bin/pgb_mcp.rs": [
+        "PGB_MCP_META_READER_DSN",
+        "writers and is rejected if it leaks into the MCP runtime environment"
+      ],
+      "crates/proxy/src/main.rs": [
+        "Development file-anchor path",
+        "operator can delete and"
+      ],
+      "crates/warden/src/main.rs": [
+        "a trip does not shed new traffic"
       ],
       "docs/deployment-patterns.md": [
         "managed service that cannot expose an exact matching HBA rule is unsupported in v0.1",

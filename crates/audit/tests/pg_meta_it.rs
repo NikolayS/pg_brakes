@@ -290,19 +290,17 @@ fn audited_principal_cannot_write_audit_table() {
     );
     assert_permission_denied(&ins.unwrap_err(), "INSERT");
 
-    // UPDATE must be denied (no privilege; would also hit the trigger).
+    // UPDATE of a real column must be denied by the role's privileges before
+    // the append-only trigger is relevant.
     let upd = agent.execute(
-        "UPDATE pgb_audit.audit_log SET reason_code = 'tampered' WHERE seq = 0",
+        "update pgb_audit.audit_log set payload = payload where seq = 0",
         &[],
     );
-    // reason_code lives inside payload, so this column may not exist; either a
-    // permission error or an undefined-column error proves the agent can't
-    // mutate. We assert it failed AND, when it's a privilege error, that it's
-    // the REVOKE doing the work.
     assert!(
         upd.is_err(),
         "audited principal MUST NOT be able to UPDATE audit rows"
     );
+    assert_permission_denied(&upd.unwrap_err(), "UPDATE");
 
     // DELETE must be denied.
     let del = agent.execute("DELETE FROM pgb_audit.audit_log WHERE seq = 0", &[]);
@@ -390,6 +388,60 @@ fn mcp_reader_is_confined_to_the_audit_tail() {
     eprintln!(
         "[it] MCP reader: audit-tail SELECT allowed; audit write, recovery read, function/procedure execute, temp CREATE, and schema CREATE all denied"
     );
+}
+
+#[test]
+fn audit_migration_reapply_removes_mcp_reader_acl_drift() {
+    if !it_enabled() {
+        eprintln!("[skip] set PG_BRAKES_IT=1 to run the MCP reader drift test");
+        return;
+    }
+    let (dbname, mut admin) = setup_fresh_db("reader_drift");
+
+    admin
+        .batch_execute(
+            "grant trigger on pgb_audit.audit_log to pgb_audit_reader; \
+             grant references (seq) on pgb_audit.audit_log to pgb_audit_reader; \
+             grant select on pgb_audit.write_recovery to pgb_audit_reader; \
+             grant create on schema pg_catalog to pgb_audit_reader; \
+             grant execute on function pgb_audit.deny_mutation() to pgb_audit_reader;",
+        )
+        .expect("inject MCP reader ACL drift");
+    admin
+        .batch_execute(&schema_sql())
+        .expect("reapply canonical audit migration");
+
+    let row = admin
+        .query_one(
+            "select \
+               has_schema_privilege('pgb_audit_reader', 'pgb_audit', 'USAGE'), \
+               has_schema_privilege('pgb_audit_reader', 'pg_catalog', 'CREATE'), \
+               has_table_privilege('pgb_audit_reader', 'pgb_audit.audit_log', 'SELECT'), \
+               has_table_privilege('pgb_audit_reader', 'pgb_audit.audit_log', 'TRIGGER'), \
+               has_table_privilege('pgb_audit_reader', 'pgb_audit.audit_log', 'REFERENCES'), \
+               has_table_privilege('pgb_audit_reader', 'pgb_audit.write_recovery', 'SELECT'), \
+               has_function_privilege( \
+                 'pgb_audit_reader', 'pgb_audit.deny_mutation()', 'EXECUTE')",
+            &[],
+        )
+        .expect("inspect drift-corrected reader privileges");
+    assert!(row.get::<_, bool>(0), "intended schema USAGE must remain");
+    assert!(!row.get::<_, bool>(1), "pg_catalog CREATE must be stripped");
+    assert!(
+        row.get::<_, bool>(2),
+        "intended audit-tail SELECT must remain"
+    );
+    for index in 3..=6 {
+        assert!(
+            !row.get::<_, bool>(index),
+            "unintended reader capability at result column {index} must be stripped"
+        );
+    }
+
+    let mut reader = connect(&reader_pgurl(&dbname));
+    reader
+        .query_one("select count(*) from pgb_audit.audit_log", &[])
+        .expect("drift-corrected reader can still read audit tail");
 }
 
 /// Assert a Postgres error is a permission/insufficient-privilege failure

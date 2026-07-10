@@ -67,7 +67,9 @@ fi
 # path and require the marker PID to match the process it started.
 grep -Fq 'PGB_WARDEN_READY_FILE=$WARDEN_READY_FILE' "$UP"
 grep -Fq '[ "$READY_PID" = "$WARDEN_PID" ]' "$UP"
-grep -Fq '[ "$RESULT" = "1" ] && [ "$WARDEN_READY" = "1" ]' "$UP"
+grep -Fq 'pgbench --no-vacuum --protocol=extended' "$UP"
+grep -Fq 'PROXY_QUERY_READY=1' "$UP"
+grep -Fq '[ "$PROXY_QUERY_READY" = "1" ] && [ "$WARDEN_READY" = "1" ]' "$UP"
 
 # Production Read accepts no alternate warden endpoint source.
 grep -Fq 'for key in PGB_WARDEN_HOST PGB_WARDEN_PORT PGB_WARDEN_DB' "$UP"

@@ -37,6 +37,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -296,6 +297,7 @@ impl Applyd {
         let statedir = std::env::temp_dir().join(format!("pgb-mcp-applyd-{tag}-{port}"));
         let _ = std::fs::remove_dir_all(&statedir);
         std::fs::create_dir_all(&statedir).unwrap();
+        std::fs::set_permissions(&statedir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let socket = statedir.join("applyd.sock");
         let anchor = statedir.join("anchor.worm");
 
@@ -308,7 +310,7 @@ impl Applyd {
             .env("PGB_APPLYD_SOCKET", &socket)
             .env("PGB_APPROVER_PUBKEY", approver_pubkey_hex)
             .env("PGB_POLICY_PATH", "../policy/policy.example.yaml")
-            .env("PGB_MCP_META_READER_DSN", &meta_dsn)
+            .env("PGB_META_DSN", &meta_dsn)
             .env("PGB_AUDIT_SIGNING_KEY", AUDIT_SIGNING_KEY)
             .env("PGB_ANCHOR_PATH", &anchor)
             .env("PGB_ANCHOR_INTERVAL_MS", "60000")

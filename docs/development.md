@@ -18,6 +18,67 @@ design records; ADR-0001 supersedes their broad write and rehearsal claims.
 
 ---
 
+## PostgresAI engineering rules
+
+The [PostgresAI rules](https://gitlab.com/postgres-ai/rules/-/tree/main/rules)
+are normative for development in this repository. Before a substantial change,
+review the current rules that apply to the files and workflow being changed. Do
+not vendor a copy: the upstream tree is canonical. This policy was reconciled
+against upstream commit `612d663a7792a868fd8336dd39b23ffc1e678e17`.
+
+In particular:
+
+- use test-driven development, fix root causes, keep changes surgical, and run
+  the relevant CI and real-Postgres tests before push;
+- follow the upstream commit, pull-request, CI, shell, PostgreSQL command, and
+  writing rules; use long `psql` options, `--no-psqlrc`, and `PAGER=cat` in new
+  operational commands;
+- new or materially modified SQL uses lowercase keywords and built-in function
+  names, `snake_case` identifiers, explicit `as` and `join`, schema-qualified
+  objects, meaningful aliases, and ISO date/time forms. Preserve exact spelling
+  only where a parser, protocol, quoted-identifier, or adversarial regression
+  test requires it;
+- do not mechanically reformat frozen historical documents. The established
+  uppercase local format in `crates/audit/sql/10_audit_meta.sql` and the deploy
+  `10_hardened_role.sql` migration is grandfathered for within-module
+  consistency, including extensions to those migrations. New standalone SQL
+  modules use the lowercase style above; and
+- document any project-specific exception in the pull request and keep it as
+  narrow as possible.
+
+Two deliberate product-envelope exceptions are currently in force. The v0.1
+certified write shape requires a single `int4` primary key discovered from the
+catalog, rather than adopting the schema guide's general `int8` identity
+recommendation. The Recognized Read Subset rejects CTEs instead of using them for
+query readability because the runtime accepts a deliberately smaller SQL
+language. Mixed-case and otherwise unusual identifiers remain valid adversarial
+test fixtures. These are safety constraints, not general schema/style advice.
+
+Additional narrow compatibility exceptions apply to existing interfaces and
+security data:
+
+- the dedicated `pgb_audit` schema is retained for privilege isolation. Audit
+  `seq`, `recovery_id`, and nonce fields are protocol-bound natural identities;
+  adding a surrogate `id` would not replace those identities;
+- schemas shared across Postgres 14–18 do not require Postgres 18-only UUIDv7.
+  Existing persisted object names, protocol fields, fixed server identifiers,
+  and string-enum values remain stable unless a versioned migration changes
+  them;
+- prefer “Postgres” in general prose. Retain “PostgreSQL” for the official
+  project/product name, protocol and catalog terminology, quoted output, and
+  places where native semantic precision matters;
+- deployment support boundaries may state that a topology cannot qualify for a
+  posture when required evidence is unavailable. Keep that language
+  provider-neutral, explain the missing evidence, and describe the supported
+  path or a future Adapter without recommending a provider switch; and
+- defined domain terms may retain their specified capitalization. Frozen
+  historical artifacts are exempt from current prose style only when clearly
+  bannered as historical. Security threat-model terms are acceptable when they
+  are technically precise; avoid casual alarm language and emoji in active
+  operational material.
+
+---
+
 ## Build status
 
 Do not maintain sprint prose here. The generated
@@ -300,9 +361,10 @@ the allow-list. A copyleft dep is a no-go, full stop.
 
 [pgDog](https://github.com/pgdogdev/pgdog) is **AGPL**. You may **study its
 approach for inspiration**, but you must **NEVER copy its code — not a line, not a
-snippet**. Everything in this repo is a **clean-room** implementation built from
-`SPEC.md`. When in doubt, **don't look** — design from the spec. This protects the
-Apache-2.0 license of the whole project; an AGPL contamination is unacceptable.
+snippet**. Everything in this repo is a **clean-room** implementation designed
+from the current ADR, capability registry, and upstream Postgres documentation.
+When in doubt, **don't look**. This protects the Apache-2.0 license of the whole
+project; an AGPL contamination is unacceptable.
 
 ---
 
@@ -352,11 +414,11 @@ The flow, enforced in order (`CLAUDE.md` §§3–4). It loops until satisfied.
 - **Spikes (throwaway, `publish = false`):** `spikes/fidelity` — kept in the
   workspace only so it compiles under the fast CI job; its DB tests are
   `PG_BRAKES_IT`-gated.
-- **Product spec:** `docs/spec/SPEC.md` (v0.8) — build exactly to it; **do not
-  edit it in feature PRs**.
-- **Decisions / rationale:** `docs/spec/decisions.md`.
-- **Intentional deviations:** `docs/spec/SPEC.amendments.md` (record with
-  rationale; the SPEC is not edited in feature PRs).
+- **Current product claims:** `capabilities.json`, ADR-0001, and `CONTEXT.md`.
+- **Current decisions / rationale:** `docs/adr/`; update the capability registry
+  with product-envelope changes.
+- **Frozen historical design:** `docs/spec/`; do not edit it in feature PRs or
+  present it as current implementation status.
 - **Operating rules:** `CLAUDE.md` (root).
 - **Docs:** [`docs/README.md`](README.md) — index of architecture / quickstart /
   development / components / demo.

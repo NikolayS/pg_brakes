@@ -57,7 +57,7 @@ impl Cluster {
         fs::write(
             datadir.join("pgb_tls.conf"),
             format!(
-                "ssl=on\nssl_cert_file='{}'\nssl_key_file='{}'\n",
+                "ssl=on\nssl_cert_file='{}'\nssl_key_file='{}'\nunix_socket_directories=''\n",
                 cert_path.display(),
                 key_path.display()
             ),

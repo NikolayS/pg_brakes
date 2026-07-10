@@ -256,7 +256,37 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA pgb_audit REVOKE EXECUTE ON FUNCTIONS FROM pg
 -- it to an application database that depends on those PUBLIC grants.
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 DO $$
+DECLARE
+  namespace_name name;
 BEGIN
+  -- Re-applying this migration is the supported ACL drift correction. Remove
+  -- every direct privilege the hostile credential may have accumulated anywhere
+  -- in this dedicated database before granting back the one intended read
+  -- surface below. Ownership cannot be revoked and remains a blocking doctor
+  -- finding that requires explicit operator repair.
+  FOR namespace_name IN
+    SELECT nspname
+    FROM pg_namespace
+    WHERE nspname !~ '^pg_temp_'
+      AND nspname !~ '^pg_toast_temp_'
+  LOOP
+    EXECUTE format(
+      'REVOKE ALL PRIVILEGES ON SCHEMA %I FROM pgb_audit_reader',
+      namespace_name
+    );
+    EXECUTE format(
+      'REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA %I FROM pgb_audit_reader',
+      namespace_name
+    );
+    EXECUTE format(
+      'REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA %I FROM pgb_audit_reader',
+      namespace_name
+    );
+    EXECUTE format(
+      'REVOKE ALL PRIVILEGES ON ALL ROUTINES IN SCHEMA %I FROM pgb_audit_reader',
+      namespace_name
+    );
+  END LOOP;
   EXECUTE format(
     'REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC',
     current_database()
@@ -283,7 +313,8 @@ GRANT INSERT, SELECT ON pgb_audit.audit_log TO pgb_audit_writer;
 --     the read-only posture is drift-corrected and auditable line-by-line.
 GRANT USAGE ON SCHEMA pgb_audit TO pgb_audit_reader;
 GRANT SELECT ON pgb_audit.audit_log TO pgb_audit_reader;
-REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON pgb_audit.audit_log FROM pgb_audit_reader;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER
+  ON pgb_audit.audit_log FROM pgb_audit_reader;
 
 -- Recovery writer access is deliberately separate from the audit-tail reader. The
 -- writer may append a recovery row, read it for an operator revert, and update ONLY

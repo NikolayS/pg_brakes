@@ -218,10 +218,14 @@ tamper-proof.
   certification. **Defense layer:** the Recognized Read Subset, database grants,
   the live doctor assessment, and schema-change controls.
 - **What the classifier denies:** all parser-represented `DataType::Custom`
-  targets—bare or qualified—are NotRead. PostgreSQL generic type literals such
+  targets — bare or qualified — are NotRead. PostgreSQL generic type literals such
   as `mytype 'value'`, which the generic parser represents as a single-quoted
-  alias rather than a type node, are now separately denied. Bare functions,
-  non-allowlisted functions, qualified/custom operators, CTEs, row locks,
+  alias rather than a type node, are now separately denied. Record-population and
+  recordset functions (`json[b]_to_record[set]` and
+  `json[b]_populate_record[set]`) are deliberately absent from the function
+  allowlist: their table-function output-column definitions can carry a
+  caller-chosen custom type in an AST field outside an expression cast. Bare
+  functions, non-allowlisted functions, qualified/custom operators, CTEs, row locks,
   unqualified base relations, and unsupported statement/AST shapes are also denied. The proxy
   additionally refuses negative or user-created (`>= 16384`) client-declared
   Parse parameter type OIDs before PostgreSQL can run a domain CHECK, input
@@ -237,14 +241,16 @@ tamper-proof.
   When Production Read routes to a replica, role attributes, memberships, and
   effective grants are inspected on that exact read endpoint rather than
   inferred from a same-named role on the primary.
-- **Deployment response:** explicit PostgreSQL SELECT grants—not
-  `RolePolicy.select_whitelist`, which is currently parsed but inert—define the
+- **Deployment response:** explicit PostgreSQL SELECT grants — not
+  `RolePolicy.select_whitelist`, which is currently parsed but inert — define the
   read surface. Prevent the runtime roles from changing schema/catalog state,
   gate migrations, and rerun doctor after every relevant DDL, extension, grant,
   or role change. Unknown or stale catalog evidence is unsupported.
 - **Repro / teeth:** `crates/pgwire/tests/classifier.rs` pins bare and qualified
-  custom casts, generic type literals (bare, qualified, quoted, and nested),
-  functions, operators, CTEs, row locks, and unqualified relations as NotRead.
+  custom casts, generic type literals (bare, qualified, quoted, and nested), a
+  `jsonb_to_recordset` custom output-column type, functions, operators, CTEs, row
+  locks, and unqualified relations as NotRead. The recordset case is pinned in
+  `custom_cast_and_generic_type_literal_are_not_read`.
   `crates/proxy/src/enforce.rs` and its session tests pin user-created Parse
   parameter OIDs as blocked before any backend frame or Bind, while OID 0 and
   bootstrap OIDs remain eligible.
