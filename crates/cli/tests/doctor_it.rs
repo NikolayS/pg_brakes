@@ -16,7 +16,7 @@
 //! It stands up its OWN throwaway cluster (any supported major 14-18) on a
 //! dedicated high port via the shared PG-bin resolver. NEVER 5432.
 
-use std::process::Command;
+use std::{net::TcpListener, process::Command};
 
 use postgres::{Client, NoTls};
 
@@ -86,6 +86,17 @@ struct ThrowawayCluster {
     port: u16,
 }
 
+fn available_loopback_port() -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("reserve a loopback test port");
+    let port = listener
+        .local_addr()
+        .expect("read reserved loopback address")
+        .port();
+    assert!(port > 1024 && port != 5432, "unsafe test port: {port}");
+    drop(listener);
+    port
+}
+
 impl ThrowawayCluster {
     fn up() -> (Self, String) {
         Self::up_at(54363, "primary")
@@ -111,6 +122,7 @@ impl ThrowawayCluster {
             .status()
             .expect("run initdb");
         assert!(status.success(), "initdb failed");
+        let server_log = datadir.join("server.log");
         let status = Command::new(format!("{bin}/pg_ctl"))
             .args([
                 "-D",
@@ -119,12 +131,19 @@ impl ThrowawayCluster {
                 &format!("-p {port} -c listen_addresses=127.0.0.1 -c unix_socket_directories=''"),
                 "-w",
                 "-l",
-                datadir.join("server.log").to_str().unwrap(),
+                server_log.to_str().unwrap(),
                 "start",
             ])
             .status()
             .expect("run pg_ctl start");
-        assert!(status.success(), "pg_ctl start failed");
+        assert!(
+            status.success(),
+            "pg_ctl start failed on port {port}: {}",
+            std::fs::read_to_string(&server_log).unwrap_or_else(|error| format!(
+                "could not read {}: {error}",
+                server_log.display()
+            ))
+        );
         let dsn = format!("host=127.0.0.1 port={port} user=postgres dbname=postgres");
         (ThrowawayCluster { datadir, port }, dsn)
     }
@@ -734,7 +753,8 @@ fn doctor_fails_closed_then_passes_when_hardened() {
     // Keep the primary pgb_agent hardened, then start a distinct postmaster whose
     // same-named runtime role is superuser. A regression that queries the primary
     // connection would see the safe role and miss this endpoint-specific defect.
-    let (replica_cluster, replica_admin_dsn) = ThrowawayCluster::up_at(54366, "replica");
+    let replica_port = available_loopback_port();
+    let (replica_cluster, replica_admin_dsn) = ThrowawayCluster::up_at(replica_port, "replica");
     let mut replica_admin =
         Client::connect(&replica_admin_dsn, NoTls).expect("replica admin connect");
     replica_admin
