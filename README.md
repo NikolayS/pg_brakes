@@ -32,7 +32,7 @@ decision is [ADR-0001](docs/adr/0001-v0-1-safety-postures.md).
 
 ## Honest guarantees
 
-- **Writes:** fail-closed writes for explicitly certified Postgres shapes. The
+- **Writes:** fail-closed writes for explicitly certified PostgreSQL shapes. The
   v0.1 target envelope is exact-key, single-table `UPDATE` and `DELETE` with a
   full-row pre-image, no primary-key mutation, and no triggers, rules, RLS,
   cascades, partitions, foreign tables, generated/identity columns, or unresolved
