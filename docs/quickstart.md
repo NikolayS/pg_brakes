@@ -1,10 +1,11 @@
-# Quickstart
+# pg_brakes quickstart
 
-There are two distinct paths. The local stack is a runnable Development Posture.
-Production Read Posture is an eligibility checklist, not yet a blanket BYO
-PostgreSQL recipe. Experimental Write Posture is non-production.
+This quickstart covers two distinct paths. The local stack is a runnable
+Development Posture. Production Read Posture is an eligibility checklist, not
+yet a blanket BYO Postgres recipe, and Experimental Write Posture is
+non-production.
 
-Current maturity is generated in [`capabilities.md`](capabilities.md).
+Current maturity status is generated into [`capabilities.md`](capabilities.md).
 
 ## Fastest evaluation: Development Posture
 
@@ -23,7 +24,7 @@ cd pg_brakes
 bash deploy/up.sh
 ```
 
-The launcher builds the binaries, creates PostgreSQL fixtures on dedicated high
+The launcher builds the binaries, creates Postgres fixtures on dedicated high
 ports, starts proxy/applyd/warden, and prints the exact `claude mcp add` command.
 The agent-facing server in that command is the current native Rust `pgb-mcp`.
 
@@ -60,14 +61,14 @@ The `pgb_agent` role must be reachable only from a dedicated proxy origin. A
 shared node, shared egress IP, or security group used by unrelated workloads is
 not a process identity and does not prove this property.
 
-For self-managed PostgreSQL, begin with
+For self-managed Postgres, begin with
 [`deploy/hba/NETWORK-POLICY.md`](../deploy/hba/NETWORK-POLICY.md) and the HBA
 template under [`deploy/hba/`](../deploy/hba). The active
 [`deployment-pattern guide`](deployment-patterns.md) describes the currently
 evaluable self-managed shape and managed-provider reference designs. RDS/Aurora,
-Cloud SQL, and Supabase deployments that cannot expose doctor's exact matching
-HBA rule are unsupported in v0.1; external network evidence cannot substitute
-because no provider evidence Adapter is shipped.
+Cloud SQL, and Supabase deployments that cannot expose the exact HBA rule
+doctor matches are unsupported in v0.1; external network evidence is no
+substitute because no provider evidence Adapter is shipped.
 
 ### 2. Install the agent-scoped roles
 
@@ -84,7 +85,7 @@ Then grant only the intended read surface:
 GRANT SELECT ON app.agent_visible_table TO pgb_agent;
 ```
 
-These PostgreSQL grants are the access control. `RolePolicy.select_whitelist` is
+These Postgres grants are the access control. `RolePolicy.select_whitelist` is
 currently parsed but inert—an empty list does not deny reads and an entry does not
 grant them. `autonomy` is likewise parsed/validated but does not change runtime
 authorization; Experimental Write always requires signed operator approval.
@@ -128,16 +129,16 @@ replica, audit, role, and budget examples before running a production preflight.
 
 Set conservative row, byte, time, and cumulative-window budgets for each agent
 role. The cumulative meter is shared across connections inside one proxy
-process, but resets on restart and is independent in each proxy instance. Budget
+process, but resets on restart and is independent in each proxy instance. Plan
 deployment capacity accordingly. Credentials belong in the supported
 environment/secret path, never in the policy file.
 
 Frontend allocation is capped at 64 KiB for startup frames and 16 MiB for tagged
 frames. Keep the default `PGB_CLIENT_FRAME_TIMEOUT_MS=300000` and
-`PGB_MAX_CONNECTIONS=128`, or lower them from measured workload evidence; both
+`PGB_MAX_CONNECTIONS=128`, or lower them based on measured workload evidence; both
 are process-local and zero is refused.
 
-The proxy is default-deny for its Recognized Read Subset, not a PostgreSQL-native
+The proxy is default-deny for its Recognized Read Subset, not a Postgres-native
 semantic resolver. The known generic type-literal AST mismatch is explicitly
 denied, and Parse parameter type OIDs are limited to OID 0 or bootstrap catalog
 objects before Bind. Inventory custom types/functions and extensions, require a current green
@@ -146,9 +147,9 @@ lockdown where feasible; that script does not replace live catalog assessment.
 
 ### 5. Configure verified transport
 
-Require TLS on the agent endpoint. For the PostgreSQL backend, the proxy
-originates SCRAM-SHA-256 and verifies PostgreSQL's server signature. Production
-Read and Experimental Write also require CA plus hostname verified TLS:
+Require TLS on the agent endpoint. For the Postgres backend, the proxy
+originates SCRAM-SHA-256 and verifies the Postgres server signature. Production
+Read and Experimental Write also require CA- and hostname-verified TLS:
 
 ```sh
 export PGB_BACKEND_TLS_CA=/etc/pgb/postgres-ca.pem
@@ -159,7 +160,7 @@ The two values are required together. A backend TLS refusal, invalid certificate
 or hostname mismatch is fatal and never retries in plaintext. Development
 Posture may explicitly use its local cleartext fixture.
 
-Synchronous PostgreSQL clients used by applyd, warden, audit, doctor, and the MCP
+Synchronous Postgres clients used by applyd, warden, audit, doctor, and the MCP
 audit reader share a second verified connector. TCP with omitted or `prefer` SSL
 mode is promoted to certificate- and hostname-validated TLS with no downgrade.
 Use a hostname that matches the certificate in every DSN; platform trust roots
@@ -213,8 +214,8 @@ Before production eligibility, test:
 - reads of ungranted tables and columns;
 - row, byte, timeout, and cumulative-window overruns;
 - proxy cancellation and warden termination;
-- a warden breaker trip, while recognizing that it currently raises/audits an
-  alarm but does not make the proxy shed new traffic;
+- a warden breaker trip, noting that it currently raises and audits an alarm
+  but does not make the proxy shed new traffic;
 - audit-writer outage and chain verification;
 - proxy restart, multi-instance budget accounting, and incident-response
   procedures.
@@ -247,7 +248,7 @@ additional warden/doctor target variables required by the deployment, and set
 `PGB_REPLICA_PASSWORD` if it differs from `PGB_BACKEND_PASSWORD`.
 `PGB_REPLICA_DOCTOR_PASSWORD` supplies the privileged HBA-evidence connection
 when it differs from `PGB_DOCTOR_PASSWORD`. Set `PGB_PG_ROOT_CERT` (or
-`PGSSLROOTCERT`) when platform roots do not trust the synchronous PostgreSQL
+`PGSSLROOTCERT`) when platform roots do not trust the synchronous Postgres
 hops.
 
 ```sh
@@ -267,12 +268,12 @@ production WORM anchor, or alternate-path denial. Complete and retain the
 manual evidence in the [deployment-pattern guide](deployment-patterns.md) before
 connecting an agent, and repeat it after relevant infrastructure changes.
 The dedicated teardown verifies marked state and tracked process identity before
-signalling only the warden and proxy. `deploy/down.sh` is Development-only and
+signaling only the warden and proxy. `deploy/down.sh` is Development-only and
 must not be used for the Production Read runtime.
 
 ## Experimental Write Posture
 
-Do not enable write tools on production in v0.1. The required target envelope is:
+Do not enable write tools in production in v0.1. The required target envelope is:
 
 - one ordinary table;
 - a schema-qualified, unaliased, plain-table `UPDATE` or `DELETE`, with no joins,
@@ -289,7 +290,7 @@ Do not enable write tools on production in v0.1. The required target envelope is
   with its primary-key index is accepted;
 - restorable columns limited to `int2`, `int4`, `int8`, `text`, `varchar`,
   `bpchar`, `name`, and `bytea`;
-- an operator-provisioned rehearsal target whose running PostgreSQL instance
+- an operator-provisioned rehearsal target whose running Postgres instance
   identity differs from the primary;
 - exact key-set approval;
 - durable Recovery Material before commit;
@@ -345,7 +346,7 @@ seed. An optional `PGB_REVERT_APPROVAL_TTL_MS` is accepted only from 1 ms throug
 The current local write demo and integration tests are Development Posture. A
 transaction rehearsal on the primary is not a substitute for an
 operator-provisioned clone in Experimental Write Posture because rollback cannot
-recall sequences or external effects. None of these controls makes writes
+undo sequence advancement or external effects. None of these controls makes writes
 production-supported.
 
 ## Contributor test loop
@@ -359,7 +360,7 @@ cargo test --workspace --locked
 python3 scripts/check-capabilities.py
 ```
 
-Real PostgreSQL checks:
+Real Postgres checks:
 
 ```sh
 PG_BRAKES_IT=1 cargo test --workspace --locked

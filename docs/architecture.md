@@ -292,7 +292,7 @@ owner-bearing catalogs checked by PostgreSQL. These catalog and role snapshots
 must be refreshed after relevant DDL, ownership, grant, role, or endpoint
 changes.
 
-## Current Module map
+## Current module map
 
 - `pgb-pgwire` — PostgreSQL wire codec and SQL classification.
 - `pgb-proxy` — inline read enforcement and statement audit.

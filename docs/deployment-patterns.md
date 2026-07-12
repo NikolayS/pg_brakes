@@ -273,7 +273,7 @@ deployment remains unsupported.
    explains how to retrieve the certificate DNS name and use `verify-full`:
    [Cloud SQL TLS configuration](https://cloud.google.com/sql/docs/postgres/configure-ssl-instance).
 
-A future public-IP design would additionally require the authorized network
+A future public-IP design would additionally require that the authorized network
 is the proxy's dedicated static egress `/32`, no other workload uses that egress,
 all IPv4 public paths are otherwise closed, and verified TLS is enabled. Google
 documents that authorized networks govern direct public-IP clients:

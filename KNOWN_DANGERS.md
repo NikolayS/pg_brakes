@@ -1,6 +1,6 @@
 # Known dangers — operational hazards in pg_brakes' own setup. Honesty-first; see also [KNOWN_BYPASSES.md](KNOWN_BYPASSES.md).
 
-## D1 — the strict `PUBLIC` lockdown (`deploy/sql/21_public_lockdown.sql`) can take down an existing production database — it is now OPT-IN, never the default
+## D1 — The strict `PUBLIC` lockdown (`deploy/sql/21_public_lockdown.sql`) can take down an existing production database — it is now OPT-IN, never the default
 **FIXED in M2 (#108).** The original `deploy/sql/10_hardened_role.sql` revoked privileges from **`PUBLIC`** in schema `public` — `REVOKE EXECUTE ON ALL FUNCTIONS … FROM PUBLIC`, `ALTER DEFAULT PRIVILEGES … REVOKE EXECUTE … FROM PUBLIC`, and the `CREATE` / `TEMPORARY` / `lo_*` revokes. Those change the privilege model for **every role in the database, not just `pgb_agent`**, and applied to a production primary they stripped implicit `PUBLIC` grants the application relied on, breaking it for users (recoverable with a re-`GRANT`, but the blast radius is invisible until something breaks).
 
 **What changed (#108).** The **default** BYO hardening

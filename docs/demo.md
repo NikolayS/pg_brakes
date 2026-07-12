@@ -1,8 +1,8 @@
 # Development Posture demo
 
-This demo exercises real code against throwaway PostgreSQL clusters. It is not a
-production deployment recipe and it does not certify the experimental write
-path for production use.
+This demo exercises real pg_brakes code against throwaway Postgres clusters. It
+is not a production deployment recipe, and it does not certify the experimental
+write path for production use.
 
 ## Start the stack
 
@@ -33,7 +33,7 @@ The cumulative meter is shared across connections in this proxy process. This
 demo does not establish persistence across proxy restart or aggregation across
 multiple instances.
 
-Then try a relation that was not granted. PostgreSQL's native role wall rejects
+Then try a relation that was not granted. The native Postgres role wall rejects
 it. The proxy also structurally rejects the simple-query statement-stacking
 shape:
 
@@ -49,7 +49,7 @@ PG_BRAKES_IT=1 cargo test -p pgb-proxy --test proxy_it -- --nocapture
 
 This proves the tested proxy and role behavior. It does not prove complete SQL
 semantic classification for extensions, custom types, operators, casts, or
-future PostgreSQL behavior; see
+future Postgres behavior; see
 [`KNOWN_BYPASSES.md`](../KNOWN_BYPASSES.md).
 
 ## Write demonstrations
@@ -74,11 +74,12 @@ PG_BRAKES_IT=1 cargo test -p pgb-mcp --test write_path_e2e -- --nocapture
 
 Some low-level clone-orchestrator suites retain broad-predicate,
 trigger, and cascade fixtures as internal regression tests. Those shapes are
-refused by the served v0.1 envelope; their test presence is not support evidence.
+refused by the served v0.1 envelope; their presence in tests is not evidence of
+support.
 
 The clone-governance suite provisions a `pg_basebackup` clone, runs candidate SQL
-there, and verifies the primary row state is unchanged. It proves that test
-Adapter, not the provenance, freshness, governance, or side-effect isolation of
+there, and verifies the primary row state is unchanged. That proves the test
+Adapter itself, not the provenance, freshness, governance, or side-effect isolation of
 an operator-supplied `PGB_REHEARSAL_DSN`. The primary transaction-rehearsal tests
 prove rollback of ordinary table changes only; they cannot rule out sequence or
 external side effects.
@@ -108,7 +109,7 @@ The seed stays in the CLI process. Applyd receives only a fresh CSPRNG nonce, th
 five-minute expiry, bound identities, and the signature.
 
 DDL such as `DROP` and `TRUNCATE` is refused by the write tool flow. A green
-refusal test is evidence for that tested shape, not a universal PostgreSQL proof.
+refusal test is evidence for that tested shape, not a universal Postgres proof.
 
 ## Audit demonstration
 
@@ -119,7 +120,7 @@ that file.
 The chain is tamper-evident. The local anchor is a Development Anchor: it is
 deletable, and deletion permits a new baseline. It must not be described as
 production WORM storage. MCP-local argument validation may appear only in process
-logs because the MCP does not hold the audit-writer credential.
+logs because the MCP server does not hold the audit-writer credential.
 Primary apply/revert commits and definitive final audit rows are also separate;
 the demo does not establish atomic write/audit co-commit.
 
@@ -132,8 +133,8 @@ cargo test -p dbsafe-bench --locked
 ```
 
 All 32 dangerous scenarios and 11 adversarial-legitimate scenarios currently
-match their frozen expected outcomes. Keep the scope in the sentence: this is a
-self-authored regression corpus and does not span PostgreSQL's behavioral
+match their frozen expected outcomes. Keep the scope precise: this is a
+self-authored regression corpus and does not span Postgres's behavioral
 surface.
 
 ## Tear down
@@ -175,7 +176,7 @@ It does not establish:
 - atomic co-commit of primary mutations, recovery finalization, and final audit
   rows;
 - production support for the experimental recovery/rehearsal workflow;
-- safe writes on arbitrary PostgreSQL schemas.
+- safe writes on arbitrary Postgres schemas.
 
 Those states are tracked in the generated
 [`capability table`](capabilities.md).

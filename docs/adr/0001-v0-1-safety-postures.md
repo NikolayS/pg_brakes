@@ -17,10 +17,10 @@ mismatches between the advertised write guarantee and the deployed path:
 - transaction rehearsal can invoke non-transactional or external effects on the
   primary;
 - the then-served dry-run left a load-bearing predicate gate disabled;
-- generated columns and other PostgreSQL relation features are not certified as
+- generated columns and other Postgres relation features are not certified as
   restorable;
 - clone configuration does not route production rehearsal to a clone;
-- the benchmark establishes results for its frozen corpus, not all PostgreSQL
+- the benchmark establishes results for its frozen corpus, not all Postgres
   behavior.
 
 Implementation note (2026-07-10): the hardcoded-PK, served-predicate,
@@ -50,7 +50,7 @@ Continuing to expand the accepted SQL surface would deepen these mismatches.
    or audit/anchor posture fail closed.
 7. Public claims describe supported postures and the frozen-corpus benchmark
    separately. The product guarantee is: **fail-closed writes for explicitly
-   certified PostgreSQL shapes**.
+   certified Postgres shapes**.
 
 ## Consequences
 
