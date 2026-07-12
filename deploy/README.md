@@ -75,7 +75,7 @@ the [quickstart table](../docs/quickstart.md#8-start-only-the-read-runtime) grou
 the variables by purpose. Typed targets, roles, and budgets live in the
 production-read policy. Use `PGB_REPLICA_PASSWORD` when it differs from
 `PGB_BACKEND_PASSWORD` and `PGB_REPLICA_DOCTOR_PASSWORD` when the privileged
-replica evidence connection uses a different secret. Synchronous PostgreSQL TCP
+replica evidence connection uses a different secret. Synchronous Postgres TCP
 hops validate certificate and hostname with platform roots plus
 `PGB_PG_ROOT_CERT`/`PGSSLROOTCERT` when needed; there is no plaintext fallback.
 
@@ -107,7 +107,7 @@ to stop a Production Read runtime.
 Image: `postgres:${PG_MAJOR:-16}` (any supported major 14–18; override with
 `PG_MAJOR`). Services: `primary` + `meta` (always on), `replica` (profile
 `replica`), `dblab` (profile `dblab`, a documented placeholder — no production
-Database Lab Adapter is shipped). The placeholder does not satisfy Experimental
+DBLab Adapter is shipped). The placeholder does not satisfy Experimental
 Write Posture; that posture requires an operator-provisioned distinct
 `PGB_REHEARSAL_DSN`.
 
@@ -163,7 +163,7 @@ Init hooks live in `deploy/init/` and run once on first boot of `primary`
 
 Uses the keg-only Homebrew Postgres binaries (any supported major, 14–18; the
 version-neutral `/opt/homebrew/opt/postgresql/bin` by default — override with the
-unified `PG_BRAKES_PG_BIN=` the variable CI sets per-major, or the legacy
+unified `PG_BRAKES_PG_BIN=` (the variable CI sets per-major), or the legacy
 `PGBIN=`). Brings up isolated,
 throwaway clusters under a git-ignored `./.localstack/` dir, on **dedicated high
 ports** that never touch any cluster already running on 5432.
@@ -419,7 +419,7 @@ deploy/hba/render-hba.sh --agent-role pgb_agent --proxy-cidr 10.0.0.5/32 >> "$PG
 > **Honest enforcement note.** Some denies (`dblink`/`postgres_fdw`/`COPY … PROGRAM`/
 > `lo_import`/`lo_export`/`pg_read_file`/server-files) cannot be expressed as a `REVOKE`
 > because the capability was never granted to a non-superuser, member-of-nothing role —
-> PostgreSQL gates them on a predefined-role membership or the superuser bit this role does
+> Postgres gates them on a predefined-role membership or the superuser bit this role does
 > not hold. The migration documents these as `[NO-GRANT]` and the harness proves each by
 > **attempting the action as the agent and asserting a permission error** (not by a paper
 > REVOKE). The harness's `assert_denied` requires a **permission/insufficient-privilege
@@ -497,7 +497,7 @@ presence of the fixture standby does not alter routing.
 
 ## Audit anchor and key maturity
 
-The PostgreSQL `_meta` sink is append-only to the audited principal and its hash
+The Postgres `_meta` sink is append-only to the audited principal and its hash
 links detect in-chain edits. The fixture additionally exercises a chain-head
 anchor using `WormAnchor`, `LocalKms`, and `LocalSecretStore`.
 

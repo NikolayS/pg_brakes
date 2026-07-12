@@ -4,19 +4,19 @@
 ![license](https://img.shields.io/badge/license-Apache--2.0-3ddc97)
 ![postgres](https://img.shields.io/badge/PostgreSQL-14--18-3ddc97)
 
-pg_brakes is a Rust safety gateway between AI agents and PostgreSQL. It puts a
-deterministic floor below the agent: least-privilege PostgreSQL roles, a
+pg_brakes is a Rust safety gateway between AI agents and Postgres. It puts a
+deterministic floor below the agent: least-privilege Postgres roles, a
 proxy-only connection path, read budgets and cancellation, explicit write
 certification, human approval, and tamper-evident audit evidence.
 
 This is a serious MVP, not yet a production-safe control plane for arbitrary
-PostgreSQL databases. The project deliberately separates three runtime postures:
+Postgres databases. The project deliberately separates three runtime postures:
 
 - **Production Read Posture** is the only v0.1 posture eligible for production
   evaluation. Eligibility is conditional on proving all network, process
   identity, credential, transport, schema, replica, audit-retention, and
   operational prerequisites. A green doctor report is necessary but cannot
-  attest external topology.
+  attest to external topology.
 - **Experimental Write Posture** is non-production. Writes must fail closed unless
   they fit the tiny Certified Write Envelope, use an operator-provisioned
   rehearsal target that applyd distinguishes from the primary, carry exact
@@ -32,17 +32,17 @@ decision is [ADR-0001](docs/adr/0001-v0-1-safety-postures.md).
 
 ## Honest guarantees
 
-- **Writes:** fail-closed writes for explicitly certified PostgreSQL shapes. The
+- **Writes:** fail-closed writes for explicitly certified Postgres shapes. The
   v0.1 target envelope is exact-key, single-table `UPDATE` and `DELETE` with a
   full-row pre-image, no primary-key mutation, and no triggers, rules, RLS,
   cascades, partitions, foreign tables, generated/identity columns, or unresolved
-  PostgreSQL semantics. The implemented experimental path carries catalog OIDs,
+  Postgres semantics. The implemented experimental path carries catalog OIDs,
   key metadata, exact quoted names, and a catalog fingerprint through exact-set
   approval, apply, recovery, and compare-and-swap revert. The posture remains
   experimental pending independent security review and production hardening of
   operator identity/workflow, audit retention, and clone lifecycle/governance.
 - **Reads:** bounded disclosure, not zero disclosure. The proxy limits rows,
-  bytes, time, and cumulative volume, while PostgreSQL grants constrain which
+  bytes, time, and cumulative volume, while Postgres grants constrain which
   data is readable. The cumulative meter is shared across connections inside one
   proxy process, but resets on restart and is not coordinated across replicas.
   Bytes already returned cannot be unread.
@@ -57,8 +57,8 @@ decision is [ADR-0001](docs/adr/0001-v0-1-safety-postures.md).
 
 The frozen benchmark currently matches expected containment/allow outcomes for
 32 dangerous scenarios and 11 adversarial-legitimate scenarios. It is a
-self-authored regression corpus, not a proof over PostgreSQL's behavioral
-surface or the product guarantee.
+self-authored regression corpus, not a proof over the behavioral surface of
+Postgres or the product guarantee.
 
 ## What exists today
 
@@ -75,7 +75,7 @@ Important deployment limits remain:
   Kubernetes policy, or process identity;
 - no production WORM/transparency-log anchor Adapter exists;
 - production postures require verified TLS on agent/proxy TCP and on all
-  synchronous PostgreSQL TCP hops used by applyd, warden, audit, doctor, and the
+  synchronous Postgres TCP hops used by applyd, warden, audit, doctor, and the
   MCP audit reader. Unix sockets are accepted as local OS transport; explicit
   plaintext TCP is Development-only;
 - frontend startup/tagged frames are allocation-capped, each agent frame has a
@@ -102,7 +102,7 @@ bash deploy/up.sh
 ```
 
 `deploy/up.sh` starts the local proxy, applyd, warden, native Rust MCP server, and
-throwaway PostgreSQL fixtures. It prints the exact `claude mcp add` command for
+throwaway Postgres fixtures. It prints the exact `claude mcp add` command for
 that run. Tear it down with:
 
 ```sh
@@ -115,7 +115,7 @@ production deployment recipe.
 
 ## Evaluate the read floor
 
-The agent must connect to `pgb-proxy`, never directly to PostgreSQL. The minimum
+The agent must connect to `pgb-proxy`, never directly to Postgres. The minimum
 shape is:
 
 ```text
@@ -126,19 +126,20 @@ pgb-warden --------------------------> tagged agent sessions
 ```
 
 The proxy is default-deny for the SQL subset it recognizes and parses, but it is
-not a PostgreSQL-native semantic resolver. On shared databases, curated function
+not a Postgres-native semantic resolver. On shared databases, curated function
 and expression handling plus the proxy-only origin remain load-bearing; the
-known generic type-literal AST mismatch is explicitly denied, while a current
-green doctor catalog assessment and schema-change controls remain mandatory.
+known generic type-literal AST mismatch is explicitly denied, and a current
+green doctor catalog assessment plus schema-change controls stay mandatory.
 Client-declared Parse parameter types are limited to OID 0 or bootstrap catalog
 OIDs so custom domain/type semantics cannot fire later on Bind.
 The shipped dedicated-database lockdown does not replace that assessment. Prefer a physical read replica so the
-credential is database-incapable of ordinary writes, while remembering that a
-replica does not prevent external effects from callable functions.
+credential is incapable of ordinary writes at the database level, while
+remembering that a replica does not prevent external effects from callable
+functions.
 
 `RolePolicy.select_whitelist` and `autonomy` are forward-compatible policy fields,
 not runtime controls in v0.1. The proxy uses the selected role's budget only.
-Explicit PostgreSQL `SELECT` grants plus doctor define the read surface, and every
+Explicit Postgres `SELECT` grants plus doctor define the read surface, and every
 Experimental Write still requires the signed single-use approval workflow.
 
 A production-eligible deployment must independently establish all of the
@@ -147,7 +148,7 @@ following:
 1. `pgb_agent` is least-privilege and can connect only from a dedicated proxy
    origin; other workloads cannot impersonate that origin.
 2. Agent-facing TLS is enabled; proxy-to-replica TLS verifies the configured CA,
-   hostname, and SCRAM server signature; and every synchronous PostgreSQL TCP
+   hostname, and SCRAM server signature; and every synchronous Postgres TCP
    DSN verifies certificate and hostname using platform roots plus
    `PGB_PG_ROOT_CERT`/`PGSSLROOTCERT` when needed. Plaintext TCP is refused.
 3. Row, byte, time, and window budgets match the data sensitivity and workload.
@@ -162,7 +163,7 @@ following:
 6. `pgb-cli doctor` is treated as evidence, not as complete network attestation.
 
 Treat a deployment as eligible only after both doctor and the environment's
-external network/process evidence are green; this is not blanket BYO PostgreSQL
+external network/process evidence are green; this is not blanket BYO Postgres
 support.
 
 For a prepared environment, the dedicated launcher starts only the read proxy
@@ -211,12 +212,12 @@ executes. A rollback rehearsal on the primary is Development Posture because it
 cannot undo sequences or external side effects.
 
 Experimental applyd refuses startup unless `clone.provider: dblab` and a
-distinct `PGB_REHEARSAL_DSN` resolve to a different running PostgreSQL instance,
+distinct `PGB_REHEARSAL_DSN` resolve to a different running Postgres instance,
 identified by `(pg_control_system().system_identifier,
 pg_postmaster_start_time())`. Unix/TCP aliases and separate databases on the
 same postmaster are refused; physical clones with their own postmaster are
 admitted. Both roles therefore need `EXECUTE` on `pg_control_system()` (a stock
-PostgreSQL `PUBLIC` default that hardened deployments may revoke). This check
+Postgres `PUBLIC` default that hardened deployments may revoke). This check
 does not prove the target is a fresh, governed DBLab clone or isolate it from
 external systems; those are operator responsibilities. Applyd
 stages the typed inverse plus SHA-256 digest in `_meta` before primary commit and
@@ -278,7 +279,7 @@ cargo test --workspace --locked
 python3 scripts/check-capabilities.py
 ```
 
-Real-PostgreSQL tests are opt-in:
+Tests against a real Postgres server are opt-in:
 
 ```sh
 PG_BRAKES_IT=1 cargo test --workspace --locked

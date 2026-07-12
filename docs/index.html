@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="description" content="Current capability and safety status for pg_brakes, a Rust gateway between AI agents and PostgreSQL.">
+  <meta name="description" content="Current capability and safety status for pg_brakes, a Rust safety gateway between AI agents and Postgres.">
   <title>pg_brakes — current status</title>
   <style>
     :root { color-scheme: dark; --bg:#09101b; --card:#111c2c; --line:#263850;
@@ -36,14 +36,14 @@
 <main>
   <div class="eyebrow">Current implementation status · v0.1</div>
   <h1>pg_brakes</h1>
-  <p class="lead">A Rust safety gateway between AI agents and PostgreSQL. The
+  <p class="lead">A Rust safety gateway between AI agents and Postgres. The
     security seam sits below the agent: least-privilege roles, a proxy-only read
     path, bounded disclosure, cancellation, explicit write certification, and
     tamper-evident audit evidence.</p>
 
   <p class="notice"><strong>Current verdict:</strong> a credible MVP and
     research-grade safety kernel—not a production-safe control plane for
-    arbitrary PostgreSQL databases. Production Read is the only posture eligible
+    arbitrary Postgres databases. Production Read is the only posture eligible
     for production evaluation. Writes remain explicitly experimental.</p>
 
   <h2>Runtime postures</h2>
@@ -67,7 +67,7 @@
     <article class="card">
       <div class="tag development">Development only</div>
       <h3>Development</h3>
-      <p>Throwaway PostgreSQL, primary transaction rehearsal, local file/HMAC
+      <p>Throwaway Postgres, primary transaction rehearsal, local file/HMAC
         anchoring, demos, and benchmark fixtures. This posture cannot produce a
         production verdict.</p>
     </article>
@@ -76,8 +76,8 @@
   <h2>Claims we make</h2>
   <div class="grid">
     <article class="card"><h3>Writes</h3><p>Fail-closed writes for explicitly
-      certified PostgreSQL shapes. This is an experimental envelope, not a claim
-      over PostgreSQL's entire behavioral surface.</p></article>
+      certified Postgres shapes. This is an experimental envelope, not a claim
+      over the entire behavioral surface of Postgres.</p></article>
     <article class="card"><h3>Reads</h3><p>Bounded disclosure, not unreadability.
       Returned bytes cannot be recalled. The cumulative meter resets on proxy
       restart and is independent per proxy process.</p></article>
@@ -90,7 +90,7 @@
   <h2>Load-bearing limits</h2>
   <ul>
     <li>The read classifier is default-deny for its recognized SQL subset, but it
-      is not PostgreSQL-native semantic resolution. The known generic type-literal
+      is not Postgres-native semantic resolution. The known generic type-literal
       AST mismatch is explicitly denied; a current green doctor catalog assessment
       and schema-change controls remain mandatory.</li>
     <li>The proxy-only origin must be a real process/egress identity. A shared
@@ -100,7 +100,7 @@
       does not consume the state to shed new traffic.</li>
     <li>The shipped file/HMAC anchor is a Development Anchor. No independently
       retained production WORM/transparency Adapter is shipped.</li>
-    <li>Experimental rehearsal proves a different running PostgreSQL instance,
+    <li>Experimental rehearsal proves a different running Postgres instance,
       not DBLab provenance, snapshot freshness, lifecycle governance, or
       isolation from external side effects.</li>
     <li>Experimental apply/revert commits can precede recovery finalization and
@@ -109,7 +109,7 @@
 
   <h2>Evidence and documentation</h2>
   <p>The machine-readable capability registry is the source of truth. CI checks
-    active documentation against it and the integration matrix exercises the
+    active documentation against it, and the integration matrix exercises the
     covered safety suite on PostgreSQL 14–18.</p>
   <ul>
     <li><a href="capabilities.md">Current capability table</a> ·

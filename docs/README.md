@@ -23,7 +23,7 @@ The v0.1 posture is intentionally narrow:
 | [`capabilities.md`](capabilities.md) | Generated capability maturity, limitations, and evidence. |
 | [`architecture.md`](architecture.md) | Runtime postures, enforcement seams, read flow, write flow, and audit coverage. |
 | [`quickstart.md`](quickstart.md) | Local evaluation plus the prerequisites for a production-eligible read deployment. |
-| [`deployment-patterns.md`](deployment-patterns.md) | Currently evaluable self-managed topology plus non-supported managed-cloud/Supabase reference designs and required evidence. |
+| [`deployment-patterns.md`](deployment-patterns.md) | Currently evaluable self-managed topology plus unsupported managed-cloud/Supabase reference designs and required evidence. |
 | [`components.md`](components.md) | Concise map of the Rust crates and deployment assets. |
 | [`demo.md`](demo.md) | Development Posture demonstrations and exactly what they prove. |
 | [`development.md`](development.md) | TDD, CI, integration tests, and contribution process. |
